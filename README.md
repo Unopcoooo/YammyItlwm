@@ -2,9 +2,9 @@
 
 **让 Intel Wireless-AC 9560 在连接普通 Wi-Fi 时，也能使用 macOS 原生隔空投送。**
 
-[C286 共存版安装指南](docs/install-c286.md) · [测试与代码来源](docs/coexistence-c286.md) · [独占 Beta 1](https://github.com/Unopcoooo/YammyItlwm/tree/awdl/sequoia-ac9560-preview) · [测试与反馈](#测试与反馈)
+[下载 Beta 2 · C286](https://github.com/Unopcoooo/YammyItlwm/releases/tag/ac9560-coexistence-beta-2-c286) · [快速安装](docs/beta2.md) · [手动配置](docs/install-c286.md) · [测试与代码来源](docs/coexistence-c286.md) · [独占 Beta 1](https://github.com/Unopcoooo/YammyItlwm/tree/awdl/sequoia-ac9560-preview) · [测试与反馈](#测试与反馈)
 
-> **当前默认分支是 C286 实验性源码。** 实机范围仅覆盖一台运行 macOS Sequoia 15.8.1（24H32）的 x86_64 电脑。GitHub 上原有的 Beta 安装包和接收工具只适用于独占版。共存版需要自行构建，暂未发布整套安装包。
+> **当前默认分支是共存版 Beta 2（C286）。** 实机范围仅覆盖一台运行 macOS Sequoia 15.8.1（24H32）的 x86_64 电脑。请下载 Beta 2 的 YammyItlwm-AC9560-C286-Beta2.zip。Beta 1 安装工具只适用于独占版。
 
 YammyItlwm is an experimental native AirDrop driver for Intel AC 9560 on macOS Sequoia 15.8.1 (24H32). C286 shares the radio with regular Wi-Fi. The older Beta 1 uses exclusive mode and has its own installer.
 
@@ -12,7 +12,7 @@ YammyItlwm is an experimental native AirDrop driver for Intel AC 9560 on macOS S
 
 | 版本 | 普通 Wi-Fi 与隔空投送 | 获取方式 |
 | --- | --- | --- |
-| **C286 共存开发版** | 同一张网卡分时工作，使用隔空投送时可保持普通 Wi-Fi 连接 | [源码与配置](docs/install-c286.md) |
+| **C286 共存开发版** | 同一张网卡分时工作，使用隔空投送时可保持普通 Wi-Fi 连接 | [预编译包与配置](docs/beta2.md) |
 | [独占 Beta 1](https://github.com/Unopcoooo/YammyItlwm/tree/awdl/sequoia-ac9560-preview) | 使用 AWDL 期间会断开普通 Wi-Fi | [原版说明](https://github.com/Unopcoooo/YammyItlwm/blob/awdl/sequoia-ac9560-preview/README.md) |
 
 AWDL 是苹果设备之间建立近距离无线连接的链路。C286 在普通 Wi-Fi 和 AWDL 之间调度同一块无线电。两者仍会争用传输时间，特别是在不同信道上工作时。
@@ -63,12 +63,12 @@ AWDL 是苹果设备之间建立近距离无线连接的链路。C286 在普通 
 
 ## 安装与配置
 
-先核对 **AC 9560、蓝牙 8087:0AAA 和系统构建 24H32**。请准备可启动的备用 EFI，再按[完整安装指南](docs/install-c286.md)操作。
+[Beta 2 快速安装与回退](docs/beta2.md) · [源码构建与手动配置](docs/install-c286.md)
 
-1. 从本分支构建 AirportItlwm、BlueToolFixup B01 和系统接收工具。接收工具会记录同一次构建的 Wi-Fi 驱动 UUID。
-2. 按指南配置 OpenCore 的驱动顺序及启动参数。排除重复加载的 Wi-Fi 和蓝牙组件。
-3. 安装共存版的 `org.unopco.awdl-system-receive`。从独占版迁移时停用旧的 `org.unopco.awdl-receive-switch`。
-4. 重启后先验证普通 Wi-Fi 和蓝牙，再测试双向隔空投送。最后测试个人热点首次连接及切回普通 Wi-Fi 后的重连。
+已有 Lilu、IntelBluetoothFirmware 和可用的系统 Python 3 时，无需自行编译。请先备份完整 EFI。
+
+1. 运行 `01-Prepare.command`，选择备用 EFI 的 OC 文件夹。工具生成包含驱动、加载顺序和启动参数的新副本。检查后换到备用盘并从它重启。
+2. 确认普通 Wi-Fi 和蓝牙正常，再运行 `02-Receiver.pkg` 安装共存版接收服务。已装旧版或切换自 Forbidden 时请先阅读迁移说明。
 
 ## 测试与反馈
 

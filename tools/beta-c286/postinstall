@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+old=org.unopco.awdl-receive-switch
+if [ -f "/Library/LaunchDaemons/$old.plist" ]; then
+  launchctl disable "system/$old"
+  if launchctl print "system/$old" >/dev/null 2>&1; then launchctl bootout "system/$old"; fi
+fi
+label=org.unopco.awdl-system-receive
+launchctl enable "system/$label"
+launchctl bootstrap system "/Library/LaunchDaemons/$label.plist"

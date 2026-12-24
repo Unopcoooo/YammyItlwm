@@ -2,7 +2,7 @@
 
 [返回项目首页](../README.md) · [开发记录与来源](coexistence-c286.md) · [独占 Beta 1](https://github.com/Unopcoooo/YammyItlwm/tree/awdl/sequoia-ac9560-preview)
 
-本文记录一台 Intel AC 9560、蓝牙 8087:0AAA 测试机的 OpenCore 配置。适用范围为 **macOS Sequoia 15.8.1，构建 24H32，x86_64**。需要能够自行编译驱动、维护 EFI 并从备用引导恢复。未提供通用安装器。
+本文记录一台 Intel AC 9560、蓝牙 8087:0AAA 测试机的 OpenCore 配置。适用范围为 **macOS Sequoia 15.8.1，构建 24H32，x86_64**。需要能够自行编译驱动、维护 EFI 并从备用引导恢复。需要预编译包请看 [Beta 2 快速安装](beta2.md)。以下为手动构建路线。
 
 ## 1. 先确认环境
 

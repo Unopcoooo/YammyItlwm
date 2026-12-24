@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+[ "$3" = / ] && [ "$(uname -m)" = x86_64 ] && [ "$(sw_vers -buildVersion)" = 24H32 ] || exit 1
+/usr/bin/python3 -I -B -c 'import json, pathlib, subprocess'
+loaded=$(kmutil showloaded --list-only)
+printf '%s\n' "$loaded" | grep -Fi '14D13CDD-6695-36A8-B804-51B6CAF61D96' | grep -Fi 'com.zxystd.AirportItlwm' >/dev/null || exit 1
+if printf '%s\n' "$loaded" | grep -Ei 'IntelBTPatcher|ForbiddenItlwm' >/dev/null; then exit 1; fi
+for path in /Library/PrivilegedHelperTools /Library/LaunchDaemons; do
+  [ ! -L "$path" ] || exit 1
+done
+label=org.unopco.awdl-system-receive
+for f in "/Library/PrivilegedHelperTools/$label" "/Library/LaunchDaemons/$label.plist"; do
+  if [ -L "$f" ] || [ -e "$f" ]; then echo 'Back up and move the existing system receiver first.'; exit 1; fi
+done
