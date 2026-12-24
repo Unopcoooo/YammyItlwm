@@ -1,76 +1,86 @@
 # YammyItlwm
 
-## AC 9560 原生 AWDL 共存开发版 · C286
+**让 Intel Wireless-AC 9560 在连接普通 Wi-Fi 时，也能使用 macOS 原生隔空投送。**
 
-这个分支面向 macOS Sequoia 15.8.1（24H32）上的 Intel Wireless-AC 9560，目标是在保持普通 Wi-Fi 连接时使用原生隔空投送。当前仍在测试发现延迟、吞吐波动和切回普通 Wi-Fi 后的个人热点重连。
+[C286 共存版安装指南](docs/install-c286.md) · [测试与代码来源](docs/coexistence-c286.md) · [独占 Beta 1](https://github.com/Unopcoooo/YammyItlwm/tree/awdl/sequoia-ac9560-preview) · [测试与反馈](#测试与反馈)
 
-**来源与致谢**　YammyItlwm 从 [laobamac/itlwm](https://github.com/laobamac/itlwm) 派生，基于 [OpenIntelWireless/itlwm](https://github.com/OpenIntelWireless/itlwm)。共存开发重点参考了 [retropineaple/ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm)，其中监听上下文的部分代码由该项目改编。感谢各位作者和贡献者。
+> **当前默认分支是 C286 实验性源码。** 实机范围仅覆盖一台运行 macOS Sequoia 15.8.1（24H32）的 x86_64 电脑。GitHub 上原有的 Beta 安装包和接收工具只适用于独占版。共存版需要自行构建，暂未发布整套安装包。
 
-[查看 C286 的代码来源、构建和验证范围](docs/coexistence-c286.md) · [返回原 Beta 分支](https://github.com/Unopcoooo/YammyItlwm/tree/awdl/sequoia-ac9560-preview)
+YammyItlwm is an experimental native AirDrop driver for Intel AC 9560 on macOS Sequoia 15.8.1 (24H32). C286 shares the radio with regular Wi-Fi. The older Beta 1 uses exclusive mode and has its own installer.
 
-This experimental branch targets Wi-Fi and native AirDrop coexistence on AC 9560. It includes code adapted from ForbiddenItlwm. See [C286 notes and credits](docs/coexistence-c286.md) for scope and provenance.
+## 选择版本
 
----
+| 版本 | 普通 Wi-Fi 与隔空投送 | 获取方式 |
+| --- | --- | --- |
+| **C286 共存开发版** | 同一张网卡分时工作，使用隔空投送时可保持普通 Wi-Fi 连接 | [源码与配置](docs/install-c286.md) |
+| [独占 Beta 1](https://github.com/Unopcoooo/YammyItlwm/tree/awdl/sequoia-ac9560-preview) | 使用 AWDL 期间会断开普通 Wi-Fi | [原版说明](https://github.com/Unopcoooo/YammyItlwm/blob/awdl/sequoia-ac9560-preview/README.md) |
 
-## 历史版本 · Experimental Beta 1
+AWDL 是苹果设备之间建立近距离无线连接的链路。C286 在普通 Wi-Fi 和 AWDL 之间调度同一块无线电。两者仍会争用传输时间，特别是在不同信道上工作时。
 
-以下独占模式说明、安装步骤和测试结果仅对应早期 Beta。使用 C286 请先阅读上方的开发版说明。
+## 已经做到什么
 
-**A little taste of native AirDrop on Intel Wi‑Fi.**\
-给 Intel 无线，尝一口原生隔空投送。
+| 功能 | 实机观察与限制 |
+| --- | --- |
+| 原生隔空投送 | 可从访达和系统分享面板发起，也能在 Mac 上接收。开发过程中与 iPhone、iPad 和 Mac 均有双向成功记录，覆盖同账号及不同账号场景。 |
+| 接收与发现 | 后台服务跟随系统隔空投送接收设置，管理 AWDL 会话。开机首次发现有时较慢，部分会话需要恢复。 |
+| Wi-Fi 共存 | 维持普通网络连接时可收发文件。切换网络、后台扫描或多个设备连续传输时仍可能出现延迟和掉速。 |
+| 无线传输 | 已在符合条件的会话中观察到 VHT80 双流、A-MPDU 聚合与 Block Ack 批量确认。实际速率取决于对端时隙、链路质量和重传情况。 |
+| 即时热点 | 指定蓝牙组合下，Mac 有成功唤起并连接同账号 iPhone 热点的记录。切回普通 Wi-Fi 后再连仍可能失败。 |
 
-**Intel AC9560 · Experimental Beta 1**
+这些记录来自项目开发期间的实机测试。尚未在每个版本、设备和系统组合上重复验证全部功能。
 
-## 有1吗？
+## 测试机与传输速度
 
-macOS Sequoia **15.8.1（24H32）/ x86_64 / Intel Wireless-AC 9560** 的原生 AirDrop 实验实现。已实现**黑苹果与苹果设备之间的原生 AirDrop 双向文件传输**，包括**同 Apple Account 设备的发送与接收**，以及**不同 Apple Account 设备之间的互相发现与互传**。使用系统 Finder / 分享菜单，没有第三方文件传输协议替代。
+| 项目 | 实机配置 |
+| --- | --- |
+| 处理器与内存 | Intel Core i5-9300H，2.40 GHz，24 GiB |
+| 无线网卡 | Intel Wireless-AC 9560，PCI 8086:A370，子系统设备 0034，IWM 固件 API 46 |
+| 蓝牙 | Intel USB 8087:0AAA |
+| 系统 | macOS Sequoia 15.8.1，构建 24H32，x86_64 |
+| 测试对端 | 原生 Mac、主力 iPhone、iPhone 12 mini、iPad |
 
-**额外进展：黑苹果 → iPhone 的剪贴板共享也已成功。** 这是修复过程中的实机观察，具体由哪次修改恢复尚未定位；目前确认的是这一方向。
+下表的 **Yammy 主机** 指上面这台黑苹果。单位为十进制 **MB/s**。每个方向只取已归档、确认文件数据经由 `awdl0` 的成功样本。历史最快一列覆盖 C200 至 C278 期间可核实的记录。C278 列展示同一轮连续测试，方便比较。
 
-**这次发布的意义是打通原生发现、连接和文件收发链路，不是已经达到日常可用的性能、稳定性或兼容范围。**
+| 发送端 | 接收端 | 历史最快 MB/s | 版本 | C278 同轮 MB/s |
+| --- | --- | ---: | :---: | ---: |
+| Yammy 主机 | 原生 Mac | 2.761 | C255 | 0.838 |
+| 原生 Mac | Yammy 主机 | 6.317 | C243 | 3.371 |
+| Yammy 主机 | 主力 iPhone | 2.878 | C277 | 1.477 |
+| 主力 iPhone | Yammy 主机 | 5.403 | C267 | 3.131 |
+| Yammy 主机 | iPhone 12 mini | 2.092 | C277 | 1.883 |
+| iPhone 12 mini | Yammy 主机 | 6.505 | C223 | 4.814 |
+| Yammy 主机 | iPad | 0.626 | C202 | — |
+| iPad | Yammy 主机 | 2.700 | C202 | — |
 
-[Beta 使用与安装说明](docs/awdl-beta.md) · [已知问题与实测](docs/awdl-status.md) · [后续路线与致谢](docs/awdl-roadmap.md) · [最早接收里程碑](docs/awdl-preview.md)
+**如何读表**　每笔采用文件阶段的平均速度，发现设备、等待接受和连接握手另计。测试常用约 7.92 MB 的文件，设备距离、信道、可用时隙及协议会变化。已排除经 USB、普通 Wi-Fi、有线网络传输和路径不明的记录。C278 当轮未测 iPad。C286 尚无同条件全方向复测，不能将这组历史数据当作 C286 的保证速度。
 
-## 请先了解这些限制
+## 还存在哪些问题
 
-- 只在开发者手中的 **一张 AC9560 / 一台电脑** 上实测过。其他 Intel 型号、不同蓝牙芯片、其他 macOS Build、Tahoe 均未完成验证；上游支持某网卡不代表本实验的 AWDL 也支持。
-- **独占无线电**：进入 AirDrop 模式时普通 Wi-Fi 会中断；暂不支持 Wi-Fi 与 AWDL 共存。请预留恢复方式。
-- Finder 的“允许这些人发现我”从“没有人/关闭接收”切到“所有人”，启动一次**最多五分钟**的会话。五分钟是防误开和风险控制的实验保护，不是硬件或 Apple 协议限制；到期后需重新手动 Off → Everyone。
-- 可以手动关闭，但停止和普通 Wi-Fi 恢复可能需要几十秒，历史也出现过更长延迟。界面显示“所有人”不代表租约已经启动。
-- **速度很慢，延迟仍有波动**。小文件曾约三秒成功，也有几十秒等待或超时；不能把单次快速成功当吞吐承诺。
-- 接收可能成功但不显示进度条；历史还出现手机实际收到、Mac 却显示已拒绝的结果不一致。睡眠唤醒、多轮及大文件稳定性仍需开发。
-- 包含针对 **24H32** 的私有接口和蓝牙兼容补丁；只面向能备份、还原 EFI 的实验用户。当前包不自动关闭 SIP/AMFI，也不承诺默认安全策略或任意 OpenCore 环境都能加载。
+- **发现和邀请**　设备可能延迟出现或短暂消失。偶尔长时间等待、显示已拒绝，或需要重新发起邀请。
+- **速度和收尾**　不同方向的吞吐量可能相差很大。曾出现进度条走完、接收端仍未确认完成的情况。请以接收端实际保存并能打开文件为准。
+- **个人热点**　能看到手机只说明发现成功。后续蓝牙连接、加密、数据通道建立和 Wi-Fi 关联均可能失败。尚未确认所有失败都有相同原因。
+- **兼容性**　驱动与接收工具依赖 macOS 私有接口。其他系统构建、其他网卡、长期睡眠唤醒，以及 Apple Watch 自动解锁、随航和 iPhone 镜像均未完成验证。
 
-## 关于这个项目
+## 安装与配置
 
-YammyItlwm 是我刚毕业时做的个人项目。个人开发和测试预算有限，暂时没办法购置很多不同型号的网卡来做兼容性验证。这次发布算是抛砖引玉，希望把已有的链路、源码和问题公开出来，欢迎有设备和驱动经验的朋友参与验证、排错和改进。请把它当作一个共同推进的起点。
+先核对 **AC 9560、蓝牙 8087:0AAA 和系统构建 24H32**。请准备可启动的备用 EFI，再按[完整安装指南](docs/install-c286.md)操作。
 
-开发基于 [laobamac/itlwm](https://github.com/laobamac/itlwm) / [OpenIntelWireless](https://github.com/OpenIntelWireless/itlwm)，参考 [Owly](https://github.com/t4t5/owly)、Broadcom 社区实现及 Apple 原生行为；各项目的硬件代码不能直接互换。蓝牙补丁基于 [BrcmPatchRAM](https://github.com/acidanthera/BrcmPatchRAM) 和 [crazyhulk 的社区工作](https://github.com/crazyhulk/BlueToolFixup-FixA2DP-BLE)。原有许可证与署名保留。
+1. 从本分支构建 AirportItlwm、BlueToolFixup B01 和系统接收工具。接收工具会记录同一次构建的 Wi-Fi 驱动 UUID。
+2. 按指南配置 OpenCore 的驱动顺序及启动参数。排除重复加载的 Wi-Fi 和蓝牙组件。
+3. 安装共存版的 `org.unopco.awdl-system-receive`。从独占版迁移时停用旧的 `org.unopco.awdl-receive-switch`。
+4. 重启后先验证普通 Wi-Fi 和蓝牙，再测试双向隔空投送。最后测试个人热点首次连接及切回普通 Wi-Fi 后的重连。
 
-## Any tops here?
+## 测试与反馈
 
-YammyItlwm brings native AirDrop file transfers in both directions between the Intel AC9560 Hackintosh and Apple devices, including sending and receiving with devices on the same Apple Account, and mutual discovery and file transfers with devices on different Apple Accounts. The beta also includes a manual Finder receive switch and a bounded five-minute session. **Broader hardware compatibility and stable cold-start transfers are not guaranteed.**
+[主机回归方法](docs/coexistence-c286.md)可用于检查代码行为。实机测速时请确认文件数据经由 `awdl0`，并分开记录等待邀请和传输文件的时间。USB、普通 Wi-Fi 和有线网络可能提供其他传输路径。
 
-**Additional progress: clipboard sharing from the Hackintosh to iPhone also works.** This was observed during the repair work; the change that restored it has not yet been identified. Only this direction is currently confirmed.
+提交问题时请附上提交号、系统构建、网卡及蓝牙型号、传输方向、文件大小、复现步骤和失败阶段。请隐去设备名、账户、网络名称、地址和配对信息，不要上传完整 EFI 或未经处理的日志。
 
-Only one physical AC9560 has been tested, on macOS 15.8.1 build 24H32. The radio is exclusive: infrastructure Wi-Fi disconnects during AWDL. Coexistence, reliability, sleep/wake behavior, progress UI, and throughput remain ongoing work. A three-second small-file success is not a speed benchmark. The maintainer recently graduated and cannot afford a broad hardware test matrix; reproducible community reports and code contributions are welcome.
+## 项目来源与致谢
 
-The beta needs **two matched kexts plus a user-space helper**. The helper observes the native receive setting; the kext owns the bounded radio/DMA lifecycle. Do not replace your entire EFI or copy machine identity/security settings from another computer. See [the installation and rollback guide](docs/awdl-beta.md) before trying it.
+YammyItlwm 从 [laobamac/itlwm](https://github.com/laobamac/itlwm) 派生，延续 [OpenIntelWireless/itlwm](https://github.com/OpenIntelWireless/itlwm) 的工作。**共存方案重点参考了 [retropineaple/ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm)**。[监听上下文绑定](itlwm/awdl/ForbiddenListenerBinding.hpp) 的部分代码由该项目改编，具体提交及适配范围见[来源说明](docs/coexistence-c286.md)。
 
-## Build and verification
-
-Xcode and Python 3 are required. Pin MacKernelSDK to the revision used by the existing source preview:
-
-```sh
-git clone https://github.com/acidanthera/MacKernelSDK.git MacKernelSDK
-git -C MacKernelSDK checkout 3f750085caa17ec3a7880f11c11bf4f48cd6a164
-xcodebuild -project itlwm.xcodeproj -scheme AirportItlwm-Sequoia \
-  -configuration Release ARCHS=x86_64 CODE_SIGNING_ALLOWED=NO build
-python3 scripts/test-awdl-beta.py
-bash tools/awdl-receive-switch/build.sh
-```
-
-The release contains the exact tested binaries. Rebuilding changes metadata/UUIDs and requires reviewing and updating the helper's UUID/hash pins; do not mix arbitrary CI artifacts with the frozen helper. BlueToolFixup source/build notes are in [bluetooth/BlueToolFixup](bluetooth/BlueToolFixup/README.md). The tagged source corresponds to the tested implementation; byte-for-byte reproducible builds are not claimed.
+感谢 [Owly](https://github.com/t4t5/owly)、Broadcom 社区、[BrcmPatchRAM](https://github.com/acidanthera/BrcmPatchRAM) 和 [crazyhulk 的蓝牙适配](https://github.com/crazyhulk/BlueToolFixup-FixA2DP-BLE)。许可与原作者声明见 [LICENSE](LICENSE)、[蓝牙组件许可](bluetooth/BlueToolFixup/LICENSE) 及各源码文件。
 
 ## Credits
 

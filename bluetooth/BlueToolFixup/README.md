@@ -1,4 +1,8 @@
-# Matched BlueToolFixup E2CB source
+# BlueToolFixup B01 · C286
+
+本分支使用 B01。构建与 OpenCore 组合见 [C286 安装指南](../../docs/install-c286.md)。启用 `-btlfxadv24h32` 并检测到 `-btleadv` 时，B01 保留 sharingd 的 AirDrop 接收修正，由外部 BTLEAdvFixup 处理低功耗蓝牙命令。以下 E2CB 内容记录早期版本和代码来源，旧版哈希不适用于 B01。
+
+## Historical E2CB source
 
 Base: crazyhulk/BlueToolFixup-FixA2DP-BLE commit d8bd62a781d04f5593d03258f4092ec9403e7805, retaining upstream BrcmPatchRAM attribution and this directory's LICENSE. The 24H32 patterns were independently relocated and checked against the tested local x86_64 bluetoothd. No Apple system binary is distributed.
 

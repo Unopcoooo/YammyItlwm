@@ -2,6 +2,8 @@
 
 这份源码快照用于研究同一张 Intel Wireless-AC 9560 同时维持普通 Wi-Fi 和原生 AWDL 的表现。实机覆盖 macOS Sequoia 15.8.1（24H32，x86_64）、IWM API 46 和 Intel 蓝牙 8087:0AAA。其他系统构建和网卡的行为仍需单独验证。
 
+[安装、配置与回退](install-c286.md) · [测试机与分方向速度](../README.md#测试机与传输速度)
+
 ## 代码来源与贡献
 
 - 基础驱动沿用 [OpenIntelWireless/itlwm](https://github.com/OpenIntelWireless/itlwm) 和 [laobamac/itlwm](https://github.com/laobamac/itlwm) 的 AirportItlwm 工作。Yammy 的 GitHub 仓库延续 laobamac/itlwm 的派生关系。
