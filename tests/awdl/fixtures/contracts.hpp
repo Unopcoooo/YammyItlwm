@@ -5,6 +5,12 @@
 #define IWM_DEF_CMD_PAYLOAD_SIZE 320
 #define IWM_TX_CMD        0x1c
 #define IWM_TX_CMD_FLG_SEQ_CTL        (1 << 13)
+#define IWM_TX_CMD_FLG_ACK            (1 << 3)
+#define IWM_TX_CMD_FLG_MH_PAD (1 << 20)
+#define IWM_TX_CMD_OFFLD_PAD (1 << 13)
+#define IWM_TX_CMD_FLG_STA_RATE (1 << 4)
+#define IWM_DEFAULT_TX_RETRY 15
+#define IWM_RTS_DFAULT_RETRY_LIMIT 3
 #define IWM_TX_CMD_FLG_BT_PRIO_POS      11
 struct iwm_tfd_tb {
     uint32_t lo;

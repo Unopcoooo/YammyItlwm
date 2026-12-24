@@ -14,6 +14,7 @@ I_U = R / "tests/awdl/fixtures"
 I_T = R / "tests/awdl/fixtures"
 
 tests = [
+    ("listener-dma", T / "listener_dma_test.cpp", [I_T]),
     ("native-peer-cache-control", T / "native_peer_cache_control_test.cpp", []),
     ("native-receive-policy", T / "native_receive_policy_test.cpp", []),
     ("native-tx-terminal", T / "native_tx_terminal_test.cpp", []),
@@ -63,12 +64,14 @@ for name, source, includes in tests:
 
 (O / "test-results.json").write_text(json.dumps(results, indent=2) + "\n")
 assert all(item["exit"] == 0 for item in results)
-assert len(results) == 24
+assert len(results) == 26
 
 source_hashes = {}
-for path in sorted((O / "source").rglob("*")):
-    if path.is_file():
-        source_hashes[str(path.relative_to(O))] = hashlib.sha256(path.read_bytes()).hexdigest()
+inputs = {Path(__file__).resolve()} | set(IW.rglob("*.hpp")) | {source for _, source, _ in tests}
+inputs.update(path for path in I_T.rglob("*") if path.is_file())
+for path in sorted(inputs):
+    source_hashes[str(path.relative_to(R))] = hashlib.sha256(path.read_bytes()).hexdigest()
+assert all(str(source.relative_to(R)) in source_hashes for _, source, _ in tests)
 (O / "source-hashes.json").write_text(json.dumps(source_hashes, indent=2) + "\n")
 print(json.dumps({"tests": len(results), "test_exit": 0,
                   "source_files": len(source_hashes)}, indent=2))

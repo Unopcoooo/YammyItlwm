@@ -51,6 +51,19 @@ struct BoundedControlSchedule {
   else {++mif;nextMif=now+uint64_t(down>32?down-32:down+32)*Tu;}
   return true;
  }
+ // The descriptor was published, but END flushed it. Keep the next scheduled
+ // opportunity and the submission count; confirmation requires a completed frame.
+ bool retireFlushed(Kind kind){
+  if(!pending || inFlight!=kind || (kind!=Psf && kind!=Mif))return false;
+  auto &count=kind==Psf?psf:mif;
+  if(!count)return false;
+  --count;pending=false;inFlight=None;return true;
+ }
+ // Keep cadence after a missed opportunity, without counting a hardware submission.
+ bool cancelUnsubmitted(Kind kind){
+  if(!submitted || !retireFlushed(kind))return false;
+  --submitted;return true;
+ }
  bool complete(bool success){
   if(!pending)return false;pending=false;inFlight=None;
   if(!success){stop();return false;}++completed;return true;

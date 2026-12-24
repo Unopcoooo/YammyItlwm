@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "NativeAbi.hpp"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -7,7 +8,7 @@ namespace ItlAwdl {
 // Target-pinned layout from macOS IO80211Family:
 // IO80211AWDLPeer::fillInCacheParams writes this 0x1d0-byte request.
 struct NativePeerCacheControl {
-    enum : size_t { Size = 0x1d0, OpcodeOffset = 4, AddressOffset = 8, AddressLength = 6 };
+    enum : size_t { Size = ItlAbi::Layout24H32::CacheBytes, OpcodeOffset = ItlAbi::Layout24H32::CacheOpcode, AddressOffset = ItlAbi::Layout24H32::CacheAddress, AddressLength = 6 };
     enum Operation : uint32_t { Add = 0, Delete = 2, Update = 6 };
     enum Completion : uint32_t { AddCompleted = 1, DeleteCompleted = 3 };
 

@@ -1,5 +1,21 @@
 # YammyItlwm
 
+## AC 9560 原生 AWDL 共存开发版 · C286
+
+这个分支面向 macOS Sequoia 15.8.1（24H32）上的 Intel Wireless-AC 9560，目标是在保持普通 Wi-Fi 连接时使用原生隔空投送。当前仍在测试发现延迟、吞吐波动和切回普通 Wi-Fi 后的个人热点重连。
+
+**来源与致谢**　YammyItlwm 从 [laobamac/itlwm](https://github.com/laobamac/itlwm) 派生，基于 [OpenIntelWireless/itlwm](https://github.com/OpenIntelWireless/itlwm)。共存开发重点参考了 [retropineaple/ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm)，其中监听上下文的部分代码由该项目改编。感谢各位作者和贡献者。
+
+[查看 C286 的代码来源、构建和验证范围](docs/coexistence-c286.md) · [返回原 Beta 分支](https://github.com/Unopcoooo/YammyItlwm/tree/awdl/sequoia-ac9560-preview)
+
+This experimental branch targets Wi-Fi and native AirDrop coexistence on AC 9560. It includes code adapted from ForbiddenItlwm. See [C286 notes and credits](docs/coexistence-c286.md) for scope and provenance.
+
+---
+
+## 历史版本 · Experimental Beta 1
+
+以下独占模式说明、安装步骤和测试结果仅对应早期 Beta。使用 C286 请先阅读上方的开发版说明。
+
 **A little taste of native AirDrop on Intel Wi‑Fi.**\
 给 Intel 无线，尝一口原生隔空投送。
 

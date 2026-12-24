@@ -16,7 +16,10 @@
 
 #define MODULE_SHORT "btlfx"
 #include "AdvSets24H32.hpp"
+#include "AirDropKey24H32.hpp"
+static unsigned appliedAirDropKey24H32 = 0;
 static bool shouldPatchAdvSets24H32 = false;
+static bool shouldPatchAirDrop24H32 = false;
 static const char *advSetsOSBuild24H32 = nullptr;
 static char advSetsInitialBuild24H32[7] = {};
 static unsigned loggedAdvSets24H32 = 0;
@@ -55,6 +58,7 @@ bool BlueToolFixup::start(IOService *provider) {
 // or take registry locks from inside the code-signing page callback.
 bool BlueToolFixup::serializeProperties(OSSerialize *serialize) const {
     auto service = const_cast<BlueToolFixup *>(this);
+    service->setProperty("AirDrop24H32Requested", shouldPatchAirDrop24H32);
     service->setProperty("Adv24H32Requested", shouldPatchAdvSets24H32);
     service->setProperty("Adv24H32BuildSymbol", advSetsOSBuild24H32 != nullptr);
     service->setProperty("Adv24H32InitialBuild", advSetsInitialBuild24H32);
@@ -62,6 +66,7 @@ bool BlueToolFixup::serializeProperties(OSSerialize *serialize) const {
     service->setProperty("Adv24H32BluetoothPages", __sync_fetch_and_or(&advSetsBluetoothPages24H32, 0), 32);
     service->setProperty("Adv24H32TargetPages", __sync_fetch_and_or(&seenAdvSetsPages24H32, 0), 32);
     service->setProperty("Adv24H32Applied", __sync_fetch_and_or(&loggedAdvSets24H32, 0), 32);
+    service->setProperty("AirDropKey24H32Applied", __sync_fetch_and_or(&appliedAirDropKey24H32, 0), 32);
     return IOService::serializeProperties(serialize);
 }
 
@@ -320,8 +325,18 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
     char path[PATH_MAX];
     int pathlen = PATH_MAX;
     FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
+    if (vn_getpath(vp, path, &pathlen) != 0) return;
+    // Receiver hash keys collapse rotating BLE addresses into one owner.
+    // This shares the existing opt-in 24H32 profile and exact-byte build gate.
+    if (shouldPatchAirDrop24H32 && advSetsBuildMatches24H32(advSetsOSBuild24H32) &&
+        strcmp(path, "/usr/libexec/sharingd") == 0) {
+        const auto applied=applyAirDropKey24H32(const_cast<void *>(data), PAGE_SIZE, page_offset);
+        const auto previous=__sync_fetch_and_or(&appliedAirDropKey24H32, applied);
+        if (applied && !previous) SYSLOG(MODULE_SHORT, "[airdrop24h32] receiver interests use per-address keys");
+        return;
+    }
     static constexpr size_t dirLength = sizeof("/usr/sbin/")-1;
-    if (vn_getpath(vp, path, &pathlen) == 0 && UNLIKELY(strncmp(path, "/usr/sbin/", dirLength) == 0)) {
+    if (UNLIKELY(strncmp(path, "/usr/sbin/", dirLength) == 0)) {
         if (strcmp(path + dirLength, "BlueTool") == 0) {
             searchAndPatch(data, PAGE_SIZE, path, kSkipUpdateFilePathOriginal, kSkipUpdateFilePathPatched);
             if (shouldPatchBoardId)
@@ -403,7 +418,9 @@ static void pluginStart() {
         if (getKernelVersion() <= KernelVersion::Sonoma)
             shouldPatchNvramCheck = checkKernelArgument("-btlfxnvramcheck");
         if (getKernelVersion() == KernelVersion::Sequoia && checkKernelArgument("-btlfxadv24h32")) {
-            shouldPatchAdvSets24H32 = true;
+            // Keep the C102 sharingd fix independent of the owner of LE commands.
+            shouldPatchAirDrop24H32 = true;
+            shouldPatchAdvSets24H32 = !checkKernelArgument("-btleadv");
             advSetsOSBuild24H32 = reinterpret_cast<const char *>(patcher.solveSymbol(KernelPatcher::KernelID, "_osversion"));
             if (!advSetsOSBuild24H32) patcher.clearError();
             if (advSetsOSBuild24H32)

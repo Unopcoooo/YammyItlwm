@@ -120,9 +120,7 @@
  */
 
 #include "ItlIwm.hpp"
-#ifdef AIRPORT_WCL
 #include "../awdl/MccChannelProfile.hpp"
-#endif
 
 void ItlIwm::
 iwm_free_tx_ring(iwm_softc *sc, struct iwm_tx_ring *ring)
@@ -218,8 +216,13 @@ iwm_alloc_tx_ring(iwm_softc *sc, struct iwm_tx_ring *ring, int qid)
     ring->tail = 0;
     
     /* We are using 10:17 for DQA tx agg */
-    if (qid > IWM_LAST_AGG_TX_QUEUE)
-        return 0;
+    if (qid > IWM_LAST_AGG_TX_QUEUE) {
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+        if ((qid != IWM_AWDL_PEER_QUEUE && qid != IWM_AWDL_AGG_QUEUE) || !awdlTemplateTxEnabled ||
+            sc->sc_device_family != IWM_DEVICE_FAMILY_9000 || !sc->sc_mqrx_supported)
+#endif
+            return 0;
+    }
     
     /* Allocate TX descriptors (256-byte aligned). */
     size = IWM_TX_RING_COUNT * sizeof (struct iwm_tfd);
@@ -276,6 +279,11 @@ fail:    iwm_free_tx_ring(sc, ring);
 int ItlIwm::
 iwm_enable_ac_txq(struct iwm_softc *sc, int qid, int fifo)
 {
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    ItlP2p::ListenerStationLease::QueueWriter listenerLane(awdlListenerStation,qid==2);
+    if(!listenerLane)return EBUSY;
+#endif
+
     XYLog("%s\n", __FUNCTION__);
     iwm_nic_assert_locked(sc);
     
@@ -318,6 +326,20 @@ iwm_enable_ac_txq(struct iwm_softc *sc, int qid, int fifo)
 int ItlIwm::
 iwm_enable_txq(struct iwm_softc *sc, int sta_id, int qid, int fifo, int ssn, int tid, int agg)
 {
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    const bool listenerOwner=awdlListenerQueueOwner(sta_id,qid,fifo,ssn,tid,agg);
+    if((qid==IWM_AWDL_PEER_QUEUE || qid==IWM_AWDL_AGG_QUEUE) && awdlSharedMacResources.protectedResources() && !listenerOwner)return EBUSY;
+    if(listenerOwner && (qid==IWM_AWDL_PEER_QUEUE || qid==IWM_AWDL_AGG_QUEUE) &&
+       IWM_READ(sc,IWM_FH_MEM_CBBC_QUEUE(qid))!=uint32_t(sc->txq[qid].desc_dma.paddr>>8))return EIO;
+    ItlP2p::ListenerStationLease::QueueWriter listenerLane(awdlListenerStation,qid==2 || sta_id==2,listenerOwner);
+    if(!listenerLane)return EBUSY;
+    const bool firmwareQueue=listenerOwner && (awdlListenerContextTrace.action==11 || awdlListenerContextTrace.action==12 || awdlListenerContextTrace.action==13 || awdlListenerContextTrace.action==14) &&
+        awdlListenerContextTrace.state.ticket.role==6 &&
+        isset(sc->sc_enabled_capa,IWM_UCODE_TLV_CAPA_DQA_SUPPORT);
+#else
+    const bool firmwareQueue=false;
+#endif
+
     XYLog("%s qid=%d tid=%d agg=%d\n", __FUNCTION__, qid, tid, agg);
     struct iwm_scd_txq_cfg_cmd cmd;
     int err = 0;
@@ -363,30 +385,34 @@ iwm_enable_txq(struct iwm_softc *sc, int sta_id, int qid, int fifo, int ssn, int
     cmd.aggregate = agg;
     cmd.tid = tid;
 
-    iwm_write_prph(sc, IWM_SCD_QUEUE_RDPTR(qid), ssn);
+    // DQA firmware owns SCD configuration for the authorized P2P lane (Linux cfg=NULL).
+    if(!firmwareQueue) {
+        iwm_write_prph(sc, IWM_SCD_QUEUE_RDPTR(qid), ssn);
 
-    iwm_write_mem32(sc,
-                    sc->sched_base + IWM_SCD_CONTEXT_QUEUE_OFFSET(qid), 0);
+        iwm_write_mem32(sc,
+                        sc->sched_base + IWM_SCD_CONTEXT_QUEUE_OFFSET(qid), 0);
 
-    /* Set scheduler window size and frame limit. */
-    iwm_write_mem32(sc,
-                    sc->sched_base + IWM_SCD_CONTEXT_QUEUE_OFFSET(qid) +
-                    sizeof(uint32_t),
-                    ((IWM_FRAME_LIMIT << IWM_SCD_QUEUE_CTX_REG2_WIN_SIZE_POS) &
-                     IWM_SCD_QUEUE_CTX_REG2_WIN_SIZE_MSK) |
-                    ((IWM_FRAME_LIMIT
-                      << IWM_SCD_QUEUE_CTX_REG2_FRAME_LIMIT_POS) &
-                     IWM_SCD_QUEUE_CTX_REG2_FRAME_LIMIT_MSK));
+        /* Set scheduler window size and frame limit. */
+        iwm_write_mem32(sc,
+                        sc->sched_base + IWM_SCD_CONTEXT_QUEUE_OFFSET(qid) +
+                        sizeof(uint32_t),
+                        ((IWM_FRAME_LIMIT << IWM_SCD_QUEUE_CTX_REG2_WIN_SIZE_POS) &
+                         IWM_SCD_QUEUE_CTX_REG2_WIN_SIZE_MSK) |
+                        ((IWM_FRAME_LIMIT
+                          << IWM_SCD_QUEUE_CTX_REG2_FRAME_LIMIT_POS) &
+                         IWM_SCD_QUEUE_CTX_REG2_FRAME_LIMIT_MSK));
 
-    iwm_write_prph(sc, IWM_SCD_QUEUE_STATUS_BITS(qid),
-                   (1 << IWM_SCD_QUEUE_STTS_REG_POS_ACTIVE) |
-                   (fifo << IWM_SCD_QUEUE_STTS_REG_POS_TXF) |
-                   (1 << IWM_SCD_QUEUE_STTS_REG_POS_WSL) |
-                   IWM_SCD_QUEUE_STTS_REG_MSK);
+        iwm_write_prph(sc, IWM_SCD_QUEUE_STATUS_BITS(qid),
+                       (1 << IWM_SCD_QUEUE_STTS_REG_POS_ACTIVE) |
+                       (fifo << IWM_SCD_QUEUE_STTS_REG_POS_TXF) |
+                       (1 << IWM_SCD_QUEUE_STTS_REG_POS_WSL) |
+                       IWM_SCD_QUEUE_STTS_REG_MSK);
 
-    if (qid == sc->cmdqid)
-        iwm_write_prph(sc, IWM_SCD_EN_CTRL,
-                       iwm_read_prph(sc, IWM_SCD_EN_CTRL) | (1 << qid));
+        if (qid == sc->cmdqid)
+            iwm_write_prph(sc, IWM_SCD_EN_CTRL,
+                           iwm_read_prph(sc, IWM_SCD_EN_CTRL) | (1 << qid));
+
+    }
 
     err = iwm_send_cmd_pdu(sc, IWM_SCD_QUEUE_CFG, 0,
                            sizeof(cmd), &cmd);
@@ -452,7 +478,7 @@ iwm_send_soc_conf(struct iwm_softc *sc)
 }
 
 int ItlIwm::
-iwm_send_update_mcc_cmd(struct iwm_softc *sc, const char *alpha2)
+iwm_send_update_mcc_cmd(struct iwm_softc *sc, const char *alpha2, MccRequest request)
 {
     XYLog("%s\n", __FUNCTION__);
     struct iwm_mcc_update_cmd mcc_cmd;
@@ -490,16 +516,42 @@ iwm_send_update_mcc_cmd(struct iwm_softc *sc, const char *alpha2)
     else
         mcc_cmd.source_id = IWM_MCC_SOURCE_OLD_FW;
     
+    if (request == MccRequest::Bios) {
+        if (mcc_cmd.source_id != IWM_MCC_SOURCE_GET_CURRENT ||
+            !ItlIbss::mccBiosCountryShouldSend(uint16_t(uint8_t(alpha2[0]) << 8 | uint8_t(alpha2[1]))))
+            return EINVAL;
+        mcc_cmd.source_id = IWM_MCC_SOURCE_BIOS;
+    }
+    if (request == MccRequest::WifiNotice) {
+        const uint16_t country=sc->sc_wifi_mcc_notice;
+        sc->sc_wifi_mcc_notice = 0;
+        if(mcc_cmd.source_id!=IWM_MCC_SOURCE_GET_CURRENT || sc->sc_wifi_mcc_generation!=sc->sc_generation ||
+           sc->sc_ic.ic_state!=IEEE80211_S_SCAN || !ItlIbss::mccCountryIsAlpha(country))return EINVAL;
+        mcc_cmd.mcc=htole16(country);
+        mcc_cmd.source_id=IWM_MCC_SOURCE_WIFI;
+    }
     if (resp_v3) { /* same size as resp_v2 */
         hcmd.len[0] = sizeof(struct iwm_mcc_update_cmd);
     } else {
         hcmd.len[0] = sizeof(struct iwm_mcc_update_cmd_v1);
     }
     
+#ifdef AIRPORT_WCL
+    if (request == MccRequest::WifiNotice) {
+        uint64_t now;
+        clock_get_uptime(&now);
+        absolutetime_to_nanoseconds(now, &now);
+        const uint64_t evidence[] = {now, uint32_t(sc->sc_generation), uint32_t(sc->sc_ic.ic_state)};
+        auto root = getController();
+        root->setProperty("IWMMccWifiRequest", &mcc_cmd, hcmd.len[0]);
+        root->setProperty("IWMMccWifiRequestContext", (void *)evidence, sizeof(evidence));
+        root->removeProperty("IWMMccWifiReply");
+    }
+#endif
     err = iwm_send_cmd(sc, &hcmd);
     if (err)
         return err;
-    
+
     pkt = hcmd.resp_pkt;
     if (!pkt || (pkt->hdr.flags & IWM_CMD_FAILED_MSK)) {
         err = EIO;
@@ -536,6 +588,17 @@ iwm_send_update_mcc_cmd(struct iwm_softc *sc, const char *alpha2)
         }
     }
 #ifdef AIRPORT_WCL
+    if (request != MccRequest::Current) {
+        const char *property = request == MccRequest::BootCurrent ? "IWMMccBootReply" :
+                               request == MccRequest::Bios ? "IWMMccBiosReply" : "IWMMccWifiReply";
+        if (auto data = OSData::withBytes(pkt->data, unsigned(resp_len))) {
+            getController()->setProperty(property, data);
+            data->release();
+        }
+        const auto status = ItlIbss::mccRead32(reinterpret_cast<const uint8_t *>(pkt->data));
+        if (request != MccRequest::BootCurrent && status > IWM_MCC_RESP_SAME_CHAN_PROFILE)
+            err = EIO;
+    }
     // AWDL read-only MCC reply capture; the original error/result/map stay intact.
     if(!err && awdlProbeCounters && pkt) {
         static_assert(sizeof(iwm_mcc_update_resp_v1)==12 && sizeof(iwm_mcc_update_resp_v3)==16,"MCC reply ABI");
@@ -546,6 +609,17 @@ iwm_send_update_mcc_cmd(struct iwm_softc *sc, const char *alpha2)
         const auto view=ItlIbss::decodeMccChannelProfile(static_cast<const uint8_t*>(static_cast<const void*>(pkt->data)),
             iwm_rx_packet_payload_len(pkt),resp_v3,map,count,uint32_t(sc->sc_generation));
         using D=ItlIbss::ExperimentObservation;auto &d=awdlProbeCounters->ibss;
+        awdlMccActive={};awdlMccUpper={};awdlMcc80={};awdlMccPrimary20={};
+        if(view.accepted()){
+            const auto raw=reinterpret_cast<const uint8_t*>(pkt->data)+(resp_v3?16:12);
+            for(unsigned i=0;i<count;++i){
+                const auto flags=ItlIbss::mccRead32(raw+4*i);
+                awdlMccPrimary20.set(map[i],ItlIbss::mccPrimary20Profile(flags));
+                awdlMcc80.set(map[i],flags&IWM_NVM_CHANNEL_80MHZ);
+                awdlMccActive.set(map[i],(flags&0xb)==0xb && !(flags&0x90));
+                awdlMccUpper.set(map[i],flags==0x741 && view.country==0x434e);
+            }
+        }
         d.set(D::MccGeneration,view.generation);d.set(D::MccStatus,view.status);d.set(D::MccCountry,view.country);
         d.set(D::MccSource,view.source);d.set(D::MccChannelCount,view.count);d.set(D::MccFlags6,view.flags6);
         d.set(D::MccFlags44,view.flags44);d.set(D::MccFlags149,view.flags149);d.set(D::MccPresent,view.present);

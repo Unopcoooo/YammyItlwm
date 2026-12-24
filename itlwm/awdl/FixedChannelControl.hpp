@@ -8,7 +8,7 @@
 namespace ItlAwdl {
 struct FixedControlView {
  ElectionView election={};uint32_t generation=0,sourceAgeUs=0;
- uint16_t aw=0,down=0;uint8_t source[6]={};
+ uint16_t aw=0,down=0;uint8_t source[6]={},masterChannel=0;
 };
 class FixedChannelControl {
  struct Entry {Advertisement advert={};uint64_t hostNs=0;uint32_t gp2=0;bool mif=false,version=false;};
@@ -53,7 +53,7 @@ public:
   if(hostAge>500000||age>500000||(hostAge>age?hostAge-age:age-hostAge)>2048)return false;
   WindowPrediction w;if(!predictWindowWithTxDelay(best->advert.sync,best->gp2,gp2,500000,best->advert.txDelayUs,w))return false;
   const uint32_t elapsed=65536-w.waitMicroseconds;
-  out.generation=gen;out.sourceAgeUs=age;memcpy(out.source,best->advert.sender,6);
+  out.generation=gen;out.masterChannel=best->advert.sync.masterChannel;out.sourceAgeUs=age;memcpy(out.source,best->advert.sender,6);
   auto &e=out.election;memcpy(e.masterAddress,best->advert.election.masterAddress,6);
   memcpy(e.syncAddress,best->advert.sender,6);memcpy(e.selfAddress,best->advert.sender,6);
   e.masterMetric=metric;e.masterCounter=counter;e.height=height+1;e.isSelfMaster=false;
@@ -61,18 +61,18 @@ public:
   return true;
  }
  bool build(uint32_t gen,uint32_t gp2,uint64_t hostNs,uint8_t subtype,uint16_t sequence,
-            uint8_t *bytes,size_t capacity,size_t &used,FixedControlView &proof)const{
+            uint8_t *bytes,size_t capacity,size_t &used,FixedControlView &proof,uint8_t channel=6,bool wide80=false)const{
   used=0;proof={};FixedControlView v;if(!view(gen,gp2,hostNs,v))return false;
   ActionParameters p={};memcpy(p.source,local,6);p.subtype=subtype;p.sequence=sequence;
   p.phyTransmitTime=p.targetTransmitTime=gp2;
-  auto &s=p.sync;s.nextChannel=s.masterChannel=6;s.awPeriod=16;s.presenceMode=4;s.afPeriod=110;
+  auto &s=p.sync;s.nextChannel=channel;s.masterChannel=v.masterChannel;s.awPeriod=16;s.presenceMode=4;s.afPeriod=110;
   s.flags=0x1800;s.awExtensionLength=s.awCommonLength=16;
   s.minExtension=s.maxMulticastExtension=s.maxUnicastExtension=s.maxActionExtension=3;
   s.nextAwSequence=s.apAlignment=v.aw;s.txDownCounter=v.down;
   s.remainingAwLength=64-v.down<16?16-(64-v.down):0;
   memcpy(s.masterAddress,v.election.masterAddress,6);
   p.channels.count=16;p.channels.steps=4;p.channels.encoding=3;p.channels.fill=0xffff;
-  for(auto &c:p.channels.entries)c={6,81};
+  for(auto &c:p.channels.entries)c={channel,uint8_t(wide80?128:channel==149?124:81)};
   auto &e=p.election;e.v2=true;memcpy(e.masterAddress,v.election.masterAddress,6);
   memcpy(e.syncAddress,v.election.syncAddress,6);e.height=v.election.height;
   e.masterMetric=v.election.masterMetric;e.masterCounter=v.election.masterCounter;e.selfMetric=60;e.selfCounter=0;

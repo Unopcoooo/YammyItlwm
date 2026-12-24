@@ -15,6 +15,7 @@ struct Summary {
     bool election;
     bool channelSequence;
 };
+inline size_t actionHeaderLength(uint8_t flags) { return (flags & 0x80) ? 28 : 24; }
 // Input is one complete, contiguous 802.11 MPDU without radiotap or trailing FCS.
 // Caller must not interpret Valid as semantic validity of individual TLV values.
 inline Result inspect(const uint8_t *p, size_t n, Summary &out) {
@@ -23,7 +24,7 @@ inline Result inspect(const uint8_t *p, size_t n, Summary &out) {
     if (p[0] != 0xd0) return Result::NotAwdl; // v0 management Action
     // Do not parse protected, fragmented, or DS-addressed management frames.
     if (p[1] & 0x47) return Result::Unsupported;
-    const size_t hdr = 24 + ((p[1] & 0x80) ? 4 : 0); // optional HT control
+    const size_t hdr = actionHeaderLength(p[1]);
     if (n < hdr) return Result::Truncated;
     if (p[22] & 0x0f) return Result::Unsupported;
     p += hdr; n -= hdr;
@@ -48,4 +49,16 @@ inline Result inspect(const uint8_t *p, size_t n, Summary &out) {
     out = candidate;
     return Result::Valid;
 }
+// Some native MIFs carry eight zero bytes after the final complete TLV.
+inline size_t nativeMifLength(const uint8_t *frame, size_t length) {
+    constexpr size_t trailer = 8;
+    if (!frame || length < 40 + trailer || frame[0] != 0xd0 ||
+        frame[actionHeaderLength(frame[1]) + 6] != 3) return length;
+    for (size_t i = length - trailer; i < length; ++i)
+        if (frame[i]) return length;
+    Summary summary;
+    return inspect(frame, length - trailer, summary) == Result::Valid && summary.tlvs
+        ? length - trailer : length;
+}
+
 } // namespace ItlAwdl

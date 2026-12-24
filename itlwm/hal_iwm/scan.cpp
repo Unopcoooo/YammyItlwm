@@ -123,6 +123,7 @@
 #include "rs.h"
 #ifdef AIRPORT_WCL
 #include "../../AirportItlwm/WCL/WCL.hpp"
+#include "../awdl/MccChannelProfile.hpp"
 #endif
 
 uint16_t ItlIwm::
@@ -234,6 +235,10 @@ iwm_umac_scan_fill_channels(struct iwm_softc *sc,
             continue;
 #endif
         
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+        if (awdlScanPlan.active && !awdlScanPlan.accepts(ieee80211_chan2ieee(ic,c)))
+            continue;
+#endif
         chan->channel_num = ieee80211_mhz2ieee(c->ic_freq, 0);
         chan->iter_count = (uint8_t)awdlScanIterations(ieee80211_mhz2ieee(c->ic_freq, 0));
         chan->iter_interval = htole16(0);
@@ -638,6 +643,7 @@ iwm_get_scan_req_umac_data(struct iwm_softc *sc, struct iwm_scan_req_umac *req)
 #define IWM_SCAN_ADWELL_MAX_BUDGET_FULL_SCAN 300
 /* adaptive dwell max budget time [TU] for directed scan */
 #define IWM_SCAN_ADWELL_MAX_BUDGET_DIRECTED_SCAN 100
+static constexpr unsigned IwmPassiveScanDwellTu = 110;
 /* adaptive dwell default high band APs number */
 #define IWM_SCAN_ADWELL_DEFAULT_HB_N_APS 8
 /* adaptive dwell default low band APs number */
@@ -704,12 +710,16 @@ iwm_umac_scan(struct iwm_softc *sc, int bgscan)
         req->v7.adwell_default_n_aps =
         IWM_SCAN_ADWELL_DEFAULT_LB_N_APS;
         
-        if (scanSSIDLength != 0)
-            req->v7.adwell_max_budget =
-            htole16(IWM_SCAN_ADWELL_MAX_BUDGET_DIRECTED_SCAN);
-        else
-            req->v7.adwell_max_budget =
-            htole16(IWM_SCAN_ADWELL_MAX_BUDGET_FULL_SCAN);
+        unsigned adaptiveBudget = scanSSIDLength != 0 ?
+            IWM_SCAN_ADWELL_MAX_BUDGET_DIRECTED_SCAN : IWM_SCAN_ADWELL_MAX_BUDGET_FULL_SCAN;
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+        // Each shared background command scans one channel, so bound its extra dwell
+        // by that channel's base passive dwell.
+        if (bgscan && !scanActive && awdlScanPlan.passiveBackgroundSlice() &&
+            adaptiveBudget > IwmPassiveScanDwellTu)
+            adaptiveBudget = IwmPassiveScanDwellTu;
+#endif
+        req->v7.adwell_max_budget = htole16(adaptiveBudget);
         
         req->v7.scan_priority = htole32(IWM_SCAN_PRIORITY_HIGH);
         req->v7.max_out_time[IWM_SCAN_LB_LMAC_IDX] = 0;
@@ -718,16 +728,16 @@ iwm_umac_scan(struct iwm_softc *sc, int bgscan)
         if (isset(sc->sc_ucode_api,
                   IWM_UCODE_TLV_API_ADAPTIVE_DWELL_V2)) {
             req->v8.active_dwell[IWM_SCAN_LB_LMAC_IDX] = 10;
-            req->v8.passive_dwell[IWM_SCAN_LB_LMAC_IDX] = 110;
+            req->v8.passive_dwell[IWM_SCAN_LB_LMAC_IDX] = IwmPassiveScanDwellTu;
         } else {
             req->v7.active_dwell = 10;
-            req->v7.passive_dwell = 110;
+            req->v7.passive_dwell = IwmPassiveScanDwellTu;
             req->v7.fragmented_dwell = 44;
         }
     } else {
         /* These timings correspond to iwlwifi's UNASSOC scan. */
         req->v1.active_dwell = 10;
-        req->v1.passive_dwell = 110;
+        req->v1.passive_dwell = IwmPassiveScanDwellTu;
         req->v1.fragmented_dwell = 44;
         req->v1.extended_dwell = 90;
 
@@ -756,6 +766,10 @@ iwm_umac_scan(struct iwm_softc *sc, int bgscan)
     }
 
     req->ooc_priority = htole32(IWM_SCAN_PRIORITY_HIGH);
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    awdlScanUid=awdlScanPlan.active?awdlScanPlan.uid:0;
+    req->uid=htole32(awdlScanUid);
+#endif
     
     cmd_data = iwm_get_scan_req_umac_data(sc, req);
     chanparam = iwm_get_scan_req_umac_chan_param(sc, req);
@@ -763,6 +777,7 @@ iwm_umac_scan(struct iwm_softc *sc, int bgscan)
                                                    (struct iwm_scan_channel_cfg_umac *)cmd_data,
                                                    scanActive, bgscan);
     chanparam->flags = 0;
+    if(!chanparam->count){::free(req);return EINVAL;}
     
     tail_data = (uint8_t*)cmd_data + sizeof(struct iwm_scan_channel_cfg_umac) *
     sc->sc_capa_n_scan_channels;
@@ -841,6 +856,23 @@ void ItlIwm::
 iwm_mcc_update(struct iwm_softc *sc, struct iwm_mcc_chub_notif *notif)
 {
 #ifdef AIRPORT_WCL
+    if (sc->sc_device_family == IWM_DEVICE_FAMILY_9000 && notif->source_id == IWM_MCC_SOURCE_WIFI) {
+        auto root = getController();
+        const bool first = !root->getProperty("IWMMccFirstWifiNotice");
+        const bool firstCountry = ItlIbss::mccCountryIsAlpha(le16toh(notif->mcc)) &&
+                                  !root->getProperty("IWMMccFirstCountryNotice");
+        if (first || firstCountry) {
+            uint64_t now;
+            clock_get_uptime(&now);
+            absolutetime_to_nanoseconds(now, &now);
+            uint32_t wire;
+            static_assert(sizeof(wire) == sizeof(*notif), "CHUB ABI");
+            memcpy(&wire, notif, sizeof(wire));
+            uint64_t evidence[] = {now, uint32_t(sc->sc_generation), uint32_t(sc->sc_ic.ic_state), wire};
+            if (first) root->setProperty("IWMMccFirstWifiNotice", evidence, sizeof(evidence));
+            if (firstCountry) root->setProperty("IWMMccFirstCountryNotice", evidence, sizeof(evidence));
+        }
+    }
     // AWDL invalidate a saved MCC permission when a real CHUB update arrives.
     if(awdlProbeCounters) {
         using D=ItlIbss::ExperimentObservation;auto &d=awdlProbeCounters->ibss;
@@ -860,13 +892,19 @@ iwm_mcc_update(struct iwm_softc *sc, struct iwm_mcc_chub_notif *notif)
         (*sc->sc_ic.ic_event_handler)(&sc->sc_ic, IEEE80211_EVT_COUNTRY_CODE_UPDATE, NULL);
     }
     sc->sc_fw_mcc_int = notif->mcc;
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    if (sc->sc_device_family == IWM_DEVICE_FAMILY_9000 &&
+        ic->ic_state == IEEE80211_S_SCAN && notif->source_id == IWM_MCC_SOURCE_WIFI) {
+        sc->sc_wifi_mcc_generation = sc->sc_generation;
+        sc->sc_wifi_mcc_notice = le16toh(notif->mcc);
+    }
+#endif
     
     if (ifp->if_flags & IFF_DEBUG) {
         DPRINTFN(3, ("%s: firmware has detected regulatory domain '%s' "
                "(0x%x)\n", DEVNAME(sc), sc->sc_fw_mcc, le16toh(notif->mcc)));
     }
     
-    /* TODO: Schedule a task to send MCC_UPDATE_CMD? */
 }
 
 uint8_t ItlIwm::
@@ -981,6 +1019,9 @@ struct ItlAwdlScanSubmission {
 int ItlIwm::
 iwm_scan(struct iwm_softc *sc)
 {
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    if(awdlSharedNative.retuning)return EBUSY;
+#endif
 #ifdef AIRPORT_WCL
     ItlIbss::OrdinaryPermit ordinaryPermit(awdlIbssExclusive);
     if (!ordinaryPermit) return EBUSY;
@@ -997,6 +1038,63 @@ iwm_scan(struct iwm_softc *sc)
         if (awdlAuxTx.pending || (awdlPeerRocEnabled &&
             (awdlRocSession.phase == ItlAwdl::RocPhase::Submitted || awdlRocSession.phase == ItlAwdl::RocPhase::AwaitStart ||
              awdlRocSession.phase == ItlAwdl::RocPhase::Running || awdlRocSession.phase == ItlAwdl::RocPhase::Stopping))) return EBUSY;
+    }
+#endif
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    auto &plan=awdlScanPlan;auto scanIc=&sc->sc_ic;
+    if(plan.active && !plan.matches(uint32_t(sc->sc_generation),scanIc->ic_wcl_scan_requested,
+        scanIc->ic_wcl_scan_active,scanIc->ic_wcl_scan_restricted,scanIc->ic_wcl_scan_ssid_length,
+        scanIc->ic_wcl_scan_ssid,scanIc->ic_wcl_scan_channels))plan.clear();
+    if(!plan.active && awdlSharedNative.active && awdlSharedNative.bsdOpened &&
+       awdlSharedNativeCurrent(true) && awdlSharedNative.ticket.homePhy==ItlP2p::Invalid &&
+       isset(sc->sc_enabled_capa,IWM_UCODE_TLV_CAPA_UMAC_SCAN)){
+        uint8_t eligible[32]={};
+        for(unsigned ch=1;ch<=IEEE80211_CHAN_MAX && ch<256;++ch)
+            if(scanIc->ic_channels[ch].ic_flags && AirportWCL::scanChannelSelected(scanIc->ic_wcl_scan_channels,
+               scanIc->ic_wcl_scan_requested && scanIc->ic_wcl_scan_restricted,ch))ItlAwdl::SharedScanPlan::add(eligible,ch);
+        plan.begin(uint32_t(sc->sc_generation),eligible,scanIc->ic_wcl_scan_requested,
+            scanIc->ic_wcl_scan_active,scanIc->ic_wcl_scan_restricted,scanIc->ic_wcl_scan_ssid_length,
+            scanIc->ic_wcl_scan_ssid,scanIc->ic_wcl_scan_channels);
+    }
+    struct PlanFailure {ItlAwdl::SharedScanPlan &plan;bool accepted=false;
+        ~PlanFailure(){if(!accepted)plan.clear();}} planFailure{plan};
+    if(plan.active){
+        if(!plan.prepare(awdlSharedNative.active))return EBUSY;
+        uint64_t deadline;clock_interval_to_deadline(le16toh(IWM_SCHED_SCAN_WATCHDOG),kMillisecondScale,&deadline);
+        uint64_t protectedUntil;clock_interval_to_deadline(
+            ItlAwdl::NativeSyncProfile::periodUs*ItlAwdl::kChannelSequenceSlots,kMicrosecondScale,&protectedUntil);
+        const auto scanUid=plan.uid;
+        for(;;){
+            uint64_t now,poll;clock_get_uptime(&now);
+            if(now>=deadline || dmaDetaching || !plan.active || plan.uid!=scanUid ||
+               plan.generation!=uint32_t(sc->sc_generation))return EBUSY;
+            uint32_t delay=0;
+            if(awdlSharedScanQuiet()){
+                auto &native=awdlSharedNative;
+                ItlAwdl::SharedFollowerWindow root;
+                if(now<protectedUntil && native.active && native.ticket.homePhy==ItlP2p::Invalid &&
+                   awdlSharedNativeCurrent(true) && iwm_nic_lock(sc)){
+                    const auto gp2=iwm_read_prph(sc,IWM_DEVICE_SYSTEM_TIME_REG);
+                    iwm_nic_unlock(sc);
+                    // Existing adaptive/passive budget, plus normal ROC admission.
+                    const uint32_t budget=isset(sc->sc_ucode_api,IWM_UCODE_TLV_API_ADAPTIVE_DWELL)?
+                        (plan.ssidLength?IWM_SCAN_ADWELL_MAX_BUDGET_DIRECTED_SCAN:IWM_SCAN_ADWELL_MAX_BUDGET_FULL_SCAN):110;
+                    if(native.follower(gp2,root))delay=root.scanDelay(gp2,
+                        ((budget>110?budget:110)+ItlP2p::ListenerTimeEvent::ReceiveDelayTu)*1024+ItlP2p::ListenerTimeEvent::GuardUs);
+                }
+                if(!delay)break;
+            }
+            // During a protected visit the native worker must be free to RX/TX.
+            plan.yield=delay==0;
+            if(delay)getMainCommandGate()->commandWakeup(&awdlListenerContextTrace.control,false);
+            clock_interval_to_deadline(delay?(delay+999)/1000:1,kMillisecondScale,&poll);
+            if(delay && poll>protectedUntil)poll=protectedUntil;
+            const auto result=getMainCommandGate()->commandSleep(&plan,poll,THREAD_UNINT);
+            if(result!=THREAD_AWAKENED && result!=THREAD_TIMED_OUT)return EBUSY;
+            if(!plan.active || plan.uid!=scanUid || plan.generation!=uint32_t(sc->sc_generation))return EBUSY;
+            plan.yield=true;
+        }
+        if(!plan.start())return EBUSY;
     }
 #endif
 #ifdef AIRPORT_WCL
@@ -1034,6 +1132,11 @@ iwm_scan(struct iwm_softc *sc)
         ieee80211_setmode(ic, IEEE80211_MODE_AUTO);
     
     sc->sc_flags |= IWM_FLAG_SCANNING;
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    planFailure.accepted=true;
+    clock_get_uptime(&awdlScanStarted);
+    awdlScanPublish();
+#endif
     if (ifp->if_flags & IFF_DEBUG)
         XYLog("%s: %s -> %s\n", ifp->if_xname,
               ieee80211_state_name[ic->ic_state],
@@ -1049,12 +1152,102 @@ iwm_scan(struct iwm_softc *sc)
     return 0;
 }
 
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+// Keep a pending infrastructure scan off the radio while an active AirDrop transfer needs service.
+unsigned ItlIwm::sharedBackgroundScanDelay()
+{
+    auto &p=awdlScanPlan;
+    auto &n=awdlSharedNative;
+    if(!awdlSharedNativeCurrent(true) || !awdlNativeDiscovery.open)return 0;
+    uint64_t uptime,now;clock_get_uptime(&uptime);absolutetime_to_nanoseconds(uptime,&now);
+    const bool uploading=n.uploadServiceAtNs>n.receiveServiceAtNs;
+    const auto lastService=uploading?n.uploadServiceAtNs:n.receiveServiceAtNs;
+    if(!lastService && !awdlNativeDiscovery.txCount && !awdlNativeDiscovery.delivered)return 0;
+    const auto hold=p.receiveDelayMs(now,lastService,ItlAwdl::NativeDiscoverySession::QueuedLifetimeNs,
+                                     ItlAwdl::SharedNativeDiscovery::UploadFeedback::CycleNs,
+                                     ItlAwdl::NativeDiscoverySession::TransferFlowLifetimeNs);
+    if(hold){
+        if(uploading)++n.scanUploadDeferrals;else ++n.scanReceiveDeferrals;
+        return hold;
+    }
+    if(!(awdlNativeDiscovery.txCount || awdlNativeDiscovery.delivered) ||
+       now>=p.sliceDeadlineNs || !iwm_nic_lock(&com))return 0;
+    const auto gp2=iwm_read_prph(&com,IWM_DEVICE_SYSTEM_TIME_REG);
+    iwm_nic_unlock(&com);
+    const uint32_t budget=p.probes && isset(com.sc_ucode_api,IWM_UCODE_TLV_API_ADAPTIVE_DWELL)?
+        (p.ssidLength?IWM_SCAN_ADWELL_MAX_BUDGET_DIRECTED_SCAN:IWM_SCAN_ADWELL_MAX_BUDGET_FULL_SCAN):IwmPassiveScanDwellTu;
+    const auto awayUs=((budget>IwmPassiveScanDwellTu?budget:IwmPassiveScanDwellTu)+ItlP2p::ListenerTimeEvent::ReceiveDelayTu)*1024+
+        ItlP2p::ListenerTimeEvent::GuardUs;
+    const auto delay=(n.backgroundScanDelay(awdlNativeDiscovery,gp2,awayUs)+999)/1000;
+    const uint64_t remaining=p.sliceDeadlineNs-now;
+    const auto maxDelay=(remaining+999999)/1000000;
+    return unsigned(delay<maxDelay?delay:maxDelay);
+}
+
+void ItlIwm::finishSharedBackgroundScan()
+{
+    auto &ic=com.sc_ic;
+    awdlScanPlan.clear();
+    ic.ic_flags &= ~(IEEE80211_F_BGSCAN | IEEE80211_F_DISABLE_BG_AUTO_CONNECT);
+    awdlScanPublish();
+    getMainCommandGate()->commandWakeup(&awdlListenerContextTrace.control,false);
+    if(ic.ic_wcl_scan_requested && ic.ic_event_handler)
+        ic.ic_event_handler(&ic,IEEE80211_EVT_SCAN_FAILED,nullptr);
+}
+
+void ItlIwm::resumeSharedBackgroundScan()
+{
+    auto &p=awdlScanPlan;auto &ic=com.sc_ic;
+    if(!p.active || !p.background || p.submitted)return;
+    // An unsubmitted slice cannot wait for a stopping owner to yield the radio.
+    if(awdlSharedNative.active && awdlSharedNative.stopping){
+        finishSharedBackgroundScan();return;
+    }
+    if(awdlSharedNative.retuning){
+        if(!timeout_add_msec(&awdlRescanTimer,1))finishSharedBackgroundScan();
+        return;
+    }
+    if(dmaDetaching || !(ic.ic_if.if_flags&IFF_RUNNING) || ic.ic_state!=IEEE80211_S_RUN ||
+       com.ns_nstate!=IEEE80211_S_RUN || !(ic.ic_flags&IEEE80211_F_BGSCAN) ||
+       (com.sc_flags&(IWM_FLAG_SCANNING|IWM_FLAG_BGSCAN|IWM_FLAG_SHUTDOWN|IWM_FLAG_RFKILL|IWM_FLAG_HW_ERR)) ||
+       !p.matches(uint32_t(com.sc_generation),ic.ic_wcl_scan_requested,ic.ic_wcl_scan_active,
+                  ic.ic_wcl_scan_restricted,ic.ic_wcl_scan_ssid_length,ic.ic_wcl_scan_ssid,ic.ic_wcl_scan_channels)){
+        finishSharedBackgroundScan();return;
+    }
+    // Never hand the next slice to firmware during station recovery.
+    // Release any previous yield so the native loop can retire and time its hold.
+    if(awdlSharedNative.active && (ic.ic_mgt_timer || awdlSharedNative.homeBeacon.intervalTu)){
+        p.yield=false;
+        getMainCommandGate()->commandWakeup(&awdlListenerContextTrace.control,false);
+        if(!timeout_add_msec(&awdlRescanTimer,46))finishSharedBackgroundScan();
+        return;
+    }
+    if(p.waiting && !p.prepare(true)){finishSharedBackgroundScan();return;}
+    const auto delay=sharedBackgroundScanDelay();
+    p.yield=delay==0;
+    if(delay || !awdlSharedScanQuiet()){
+        getMainCommandGate()->commandWakeup(&awdlListenerContextTrace.control,false);
+        if(!timeout_add_msec(&awdlRescanTimer,delay?int(delay):1))finishSharedBackgroundScan();
+        return;
+    }
+    if(!p.start()){finishSharedBackgroundScan();return;}
+    const int err=iwm_umac_scan(&com,1);
+    if(err && err!=1){finishSharedBackgroundScan();return;}
+    com.sc_flags|=IWM_FLAG_BGSCAN;
+    awdlScanPublish();
+}
+#endif
+
 int ItlIwm::
 iwm_bgscan(struct ieee80211com *ic)
 {
     XYLog("%s\n", __FUNCTION__);
     struct iwm_softc *sc = (struct iwm_softc *)IC2IFP(ic)->if_softc;
     ItlIwm *that = container_of(sc, ItlIwm, com);
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    if(that->awdlSharedNative.retuning || (that->awdlSharedNative.active &&
+       (ic->ic_mgt_timer || that->awdlSharedNative.homeBeacon.intervalTu)))return EBUSY;
+#endif
 #ifdef AIRPORT_WCL
     ItlIbss::OrdinaryPermit ordinaryPermit(that->awdlIbssExclusive);
     if (!ordinaryPermit) return EBUSY;
@@ -1078,8 +1271,35 @@ iwm_bgscan(struct ieee80211com *ic)
 #endif
     int err;
     
-    if (sc->sc_flags & IWM_FLAG_SCANNING)
+    if (sc->sc_flags & IWM_FLAG_SCANNING) {
+#ifdef AIRPORT_WCL
+        // Do not claim ownership of a firmware scan started by another request.
+        if (ic->ic_wcl_scan_requested)
+            return EBUSY;
+#endif
         return 0;
+    }
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    // The caller sets the net80211 BGSCAN bit after we return. Submit from
+    // the scan timer so a terminal response cannot race that ownership bit.
+    if(that->getMainWorkLoop()->inGate() && that->awdlRescanTimer &&
+       !that->awdlScanPlan.active && !(sc->sc_flags&IWM_FLAG_BGSCAN) &&
+       ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted &&
+       that->awdlSharedNative.bsdOpened && that->awdlSharedNative.ticket.homePhy!=ItlP2p::Invalid &&
+       that->awdlSharedNativeCurrent(true) && isset(sc->sc_enabled_capa,IWM_UCODE_TLV_CAPA_UMAC_SCAN)){
+        uint8_t eligible[32]={};
+        for(unsigned ch=1;ch<=IEEE80211_CHAN_MAX && ch<256;++ch)
+            if(ic->ic_channels[ch].ic_flags && AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,true,ch))
+                ItlAwdl::SharedScanPlan::add(eligible,ch);
+        auto &p=that->awdlScanPlan;
+        if(p.begin(uint32_t(sc->sc_generation),eligible,true,ic->ic_wcl_scan_active,true,
+                   ic->ic_wcl_scan_ssid_length,ic->ic_wcl_scan_ssid,ic->ic_wcl_scan_channels)){
+            p.background=true;p.waiting=true;
+            if(timeout_add_msec(&that->awdlRescanTimer,1))return 0;
+            p.clear();return EBUSY;
+        }
+    }
+#endif
     
     if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_UMAC_SCAN))
         err = that->iwm_umac_scan(sc, 1);
@@ -1098,7 +1318,9 @@ int ItlIwm::
 iwm_umac_scan_abort(struct iwm_softc *sc)
 {
     struct iwm_umac_scan_abort cmd = { 0 };
-    
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    cmd.uid=htole32(awdlScanUid);
+#endif
     return iwm_send_cmd_pdu(sc,
                             IWM_WIDE_ID(IWM_LONG_GROUP, IWM_SCAN_ABORT_UMAC),
                             0, sizeof(cmd), &cmd);
@@ -1135,13 +1357,24 @@ int ItlIwm::
 iwm_scan_abort(struct iwm_softc *sc)
 {
     int err;
+#ifdef AIRPORT_WCL
+    const bool cacheScan=(sc->sc_flags&IWM_FLAG_BGSCAN) &&
+        (sc->sc_ic.ic_flags&IEEE80211_F_BGSCAN) &&
+        (sc->sc_ic.ic_flags&IEEE80211_F_DISABLE_BG_AUTO_CONNECT);
+#endif
     
     if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_UMAC_SCAN))
         err = iwm_umac_scan_abort(sc);
     else
         err = iwm_lmac_scan_abort(sc);
     
-    if (err == 0)
+    if (err == 0) {
         sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+#ifdef AIRPORT_WCL
+        // Abort replaces the terminal callback when we move to a foreground scan.
+        if(cacheScan)
+            sc->sc_ic.ic_flags &= ~(IEEE80211_F_BGSCAN | IEEE80211_F_DISABLE_BG_AUTO_CONNECT);
+#endif
+    }
     return err;
 }

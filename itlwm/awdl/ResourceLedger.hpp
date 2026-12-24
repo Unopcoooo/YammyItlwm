@@ -7,12 +7,16 @@ namespace ItlP2p {
 // Native command-slot completion and explicit FW status remain distinct.
 enum class ResourceKind : uint8_t { Phy, Mac, Binding };
 enum class Presence : uint8_t { Unknown, Absent, Present };
-enum class Completion : uint8_t { NotSubmitted, Ambiguous, NativeCompleted, StatusAccepted };
+enum class Completion : uint8_t { NotSubmitted, Ambiguous, NativeCompleted, StatusAccepted, FirmwareAck, InitialImage };
+inline bool authoritativeMacCompletion(Completion c) {
+    return c==Completion::StatusAccepted || c==Completion::FirmwareAck;
+}
 struct ResourceCommand {
     ResourceKind kind=ResourceKind::Phy;
     uint32_t context=Invalid, action=0;
     uint32_t channel=0, role=0, tsf=0, phy=Invalid, lmac=0;
     uint32_t macs[3]={Invalid,Invalid,Invalid};
+    uint32_t phyBytes=0,phyWire[10]={};
 };
 struct ResourceFact {
     ResourceCommand command;
@@ -21,6 +25,11 @@ struct ResourceFact {
     uint64_t revision=0, pending=0;
     bool quarantined=false;
 };
+inline bool knownMacFact(const ResourceFact &f) {
+    return !f.pending && !f.quarantined && f.presence!=Presence::Unknown &&
+        (authoritativeMacCompletion(f.proof) ||
+         (f.presence==Presence::Absent && f.proof==Completion::InitialImage));
+}
 struct ResourceReceipt {
     ResourceCommand command;
     ResourceFact before;
@@ -61,8 +70,34 @@ class ResourceLedger {
         ++s.revision;
     }
 public:
+    static bool validCommand(const ResourceCommand &c) { return payloadValid(c); }
+    uint32_t driverGeneration() const { return generation; }
+    uint64_t observationEpoch() const { return epoch; }
+private:
+    friend class CoexistenceObserver;
+    // Qualified, fully reset regular image only. This is host initialization
+    // evidence, not a firmware enumeration or synthetic REMOVE completion.
+    bool initializeImageInventory(uint32_t g,uint64_t expectedEpoch) {
+        if(exhausted || !g || generation!=g || epoch!=expectedEpoch)return false;
+        auto pristine=[](const ResourceFact &s) {return s.presence==Presence::Unknown &&
+            s.proof==Completion::Ambiguous && !s.revision && !s.pending && !s.quarantined;};
+        for(const auto &s:phys)if(!pristine(s))return false;
+        for(const auto &s:macs)if(!pristine(s))return false;
+        for(const auto &s:bindings)if(!pristine(s))return false;
+        for(unsigned i=0;i<4;++i) {
+            auto &s=macs[i];s.command.kind=ResourceKind::Mac;s.command.context=i;
+            s.presence=Presence::Absent;s.proof=Completion::InitialImage;s.revision=1;
+        }
+        for(unsigned i=0;i<3;++i) {
+            auto &s=bindings[i];s.command.kind=ResourceKind::Binding;s.command.context=i;
+            s.presence=Presence::Absent;s.proof=Completion::InitialImage;s.revision=1;
+        }
+        return true; // PHY/station/queue state is NOT initialized by this method.
+    }
+public:
     // A driver generation change is NOT proof that all resources are absent.
-    // Even a known fresh FW begins with Unknown until its commands are seen.
+    // Invalidated facts remain Unknown unless the qualified initial-image
+    // policy or actual command evidence subsequently establishes their state.
     // Call before the first command of each generation and on reset/fault/DMA
     // teardown. Same generation invalidation still revokes every old receipt.
     void invalidate(uint32_t g) {
@@ -102,7 +137,8 @@ public:
         const auto revision=s.revision+1;
         if(result==Completion::NotSubmitted) {s=r.before;s.revision=revision;return true;}
         if(result==Completion::Ambiguous) {unknown(s,true);return true;}
-        if(result!=Completion::NativeCompleted && result!=Completion::StatusAccepted) {
+        if((result!=Completion::NativeCompleted && result!=Completion::StatusAccepted && result!=Completion::FirmwareAck) ||
+           (result==Completion::FirmwareAck && r.command.kind==ResourceKind::Binding)) {
             unknown(s,true);return false;
         }
         s.command=r.command;s.pending=0;s.revision=revision;s.proof=result;
@@ -116,7 +152,8 @@ public:
         BindingSnapshot b;auto s=get(ResourceKind::Binding,id);
         if(!s || exhausted || s->pending || s->quarantined || !generation ||
            s->presence==Presence::Unknown || s->revision>UINT32_MAX ||
-           s->proof!=Completion::StatusAccepted)return b;
+           (s->proof!=Completion::StatusAccepted &&
+            !(s->presence==Presence::Absent && s->proof==Completion::InitialImage)))return b;
         // This is a diagnostic candidate for planBindingEdit. Dependencies,
         // resource reservations and complete source coverage are still required.
         b.known=true;b.present=s->presence==Presence::Present;b.generation=generation;

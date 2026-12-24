@@ -573,6 +573,18 @@ iwm_release_frames(struct iwm_softc *sc, struct ieee80211_node *ni,
          * Empty list is valid as well since nssn indicates frames were
          * received.
          */
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+        if (!ml_empty(&entries[index].frames)) {
+            struct timeval now, age;
+            getmicrouptime(&now);
+            timersub(&now, &entries[index].reorder_time, &age);
+            if (age.tv_sec > 0)
+                IOLog("itlwm: STA BA reorder release generation=%u channel=%d age_ms=%llu stored=%u\n",
+                      unsigned(sc->sc_generation), chanidx,
+                      (unsigned long long)age.tv_sec * 1000 + age.tv_usec / 1000,
+                      unsigned(reorder_buf->num_stored));
+        }
+#endif
         while ((m = ml_dequeue(&entries[index].frames)) != NULL) {
             iwm_rx_frame(sc, m, chanidx, rx_pkt_status, is_shortpre,
                          rate_n_flags, device_timestamp, rxi, ml);
@@ -592,11 +604,18 @@ iwm_release_frames(struct iwm_softc *sc, struct ieee80211_node *ni,
     reorder_buf->head_sn = nssn;
     
 set_timer:
-    if (reorder_buf->num_stored && !reorder_buf->removed) {
-        timeout_add_usec(&reorder_buf->reorder_timer,
-                         RX_REORDER_BUF_TIMEOUT_MQ_USEC);
-    } else
-        timeout_del(&reorder_buf->reorder_timer);
+    iwm_arm_reorder_timeout(reorder_buf);
+}
+
+void ItlIwm::iwm_arm_reorder_timeout(struct iwm_reorder_buffer *buf)
+{
+    if (!buf->num_stored || buf->removed) {
+        timeout_del(&buf->reorder_timer);
+        return;
+    }
+    // Incoming frames must not move an already pending BA gap deadline.
+    if (!timeout_pending(&buf->reorder_timer))
+        timeout_add_usec(&buf->reorder_timer, RX_REORDER_BUF_TIMEOUT_MQ_USEC);
 }
 
 int ItlIwm::
@@ -814,12 +833,12 @@ iwm_rx_reorder(struct iwm_softc *sc, mbuf_t m, int chanidx,
         entries[index].rate_n_flags = rate_n_flags;
         entries[index].device_timestamp = device_timestamp;
         memcpy(&entries[index].rxi, rxi, sizeof(entries[index].rxi));
+        getmicrouptime(&entries[index].reorder_time);
     }
     
     /* put in reorder buffer */
     ml_enqueue(&entries[index].frames, m);
     buffer->num_stored++;
-    getmicrouptime(&entries[index].reorder_time);
     
     if (is_amsdu) {
         buffer->last_amsdu = sn;
@@ -839,6 +858,8 @@ iwm_rx_reorder(struct iwm_softc *sc, mbuf_t m, int chanidx,
      */
     if (!is_amsdu || last_subframe)
         iwm_release_frames(sc, ni, rxba, buffer, nssn, ml);
+    else
+        iwm_arm_reorder_timeout(buffer);
     
     ieee80211_release_node(ic, ni);
     return 1;
@@ -866,6 +887,9 @@ iwm_rx_mpdu_mq(struct iwm_softc *sc, mbuf_t m, void *pktdata,
     memset(&rx_status, 0, sizeof(struct ieee80211_rx_status));
     
     desc = (struct iwm_rx_mpdu_desc *)pktdata;
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    if(awdlListenerRxWire(pktdata,diagnosticWireLength)){mbuf_freem(m);return;}
+#endif
 #ifdef AIRPORT_WCL
     ItlAwdl::RawRxMetadata diagnostic;
     if(awdlRawRxEnabled || awdlIbssDataActive()) {
@@ -1017,6 +1041,21 @@ iwm_rx_mpdu_mq(struct iwm_softc *sc, mbuf_t m, void *pktdata,
     rxi.rxi_tstamp = le64toh(desc->v1.tsf_on_air_rise);
     rxi.rxi_chan = chanidx;
     
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    // Only associated AP data, before BA reorder and BSD delivery.
+    const auto wh=mtod(m,const struct ieee80211_frame *);
+    if (mbuf_len(m)>=sizeof(*wh) && ic->ic_state==IEEE80211_S_RUN && ic->ic_bss &&
+        (wh->i_fc[0]&IEEE80211_FC0_TYPE_MASK)==IEEE80211_FC0_TYPE_DATA &&
+        IEEE80211_ADDR_EQ(wh->i_addr2,ic->ic_bss->ni_bssid)) {
+        auto &batch=staRxBatch;
+        uint64_t now;absolutetime_to_nanoseconds(mach_absolute_time(),&now);
+        const auto gp2=le32toh(desc->v1.gp2_on_air_rise);
+        if(!batch.count){batch.firstHost=now;batch.firstGp2=gp2;}
+        const uint32_t delta=gp2-batch.firstGp2;
+        if(delta<0x80000000u && delta>batch.maxDelta)batch.maxDelta=delta;
+        batch.lastHost=now;++batch.count;
+    }
+#endif
     if (iwm_rx_reorder(sc, m, chanidx, desc,
                        (phy_info & IWM_RX_MPDU_PHY_SHORT_PREAMBLE),
                        rate_n_flags, device_timestamp, &rxi, ml)) {
@@ -1108,6 +1147,10 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
         if(code==IWM_REPLY_RX_MPDU_CMD)
             awdlRawRxWire(ItlAwdl::RawIngress,pkt->data,iwm_rx_packet_payload_len(pkt),sc->sc_mqrx_supported);
 #endif
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+        if(code==IWM_REPLY_RX_MPDU_CMD && sc->sc_mqrx_supported && awdlSharedNative.active)
+            awdlSharedNativeRxTcp(pkt->data,iwm_rx_packet_payload_len(pkt));
+#endif
         if (code == IWM_REPLY_RX_MPDU_CMD && ++nmpdu == 1) {
             /* Take mbuf m0 off the RX ring. */
             if (iwm_rx_addbuf(sc, IWM_RBUF_SIZE, sc->rxq.cur)) {
@@ -1121,6 +1164,9 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
 //            KASSERT(data->m != m0, "data->m != m0");
         }
         
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+        if(code==IWM_BT_PROFILE_NOTIFICATION)awdlSharedBtObservation(pkt->data,iwm_rx_packet_payload_len(pkt));
+#endif
         switch (code) {
 #ifdef AIRPORT_WCL
             case IWM_BEACON_NOTIFICATION:
@@ -1360,6 +1406,10 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
                 
             case IWM_INIT_COMPLETE_NOTIF:
                 sc->sc_init_complete |= IWM_INIT_COMPLETE;
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+                if (sc->sc_ic.ic_wcl_mac_reconfig)
+                    getMainCommandGate()->commandWakeup(&sc->sc_init_complete, false);
+#endif
                 wakeupOn(&sc->sc_init_complete);
                 break;
                 
@@ -1379,6 +1429,19 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
             case IWM_SCAN_COMPLETE_UMAC: {
                 struct iwm_umac_scan_complete *notif;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwm_umac_scan_complete *);
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+                awdlScanLastReceivedUid=le32toh(notif->uid);awdlScanLastStatus=notif->status;
+                if(awdlScanNotifications!=UINT32_MAX)++awdlScanNotifications;
+                if(awdlScanLastReceivedUid!=awdlScanUid){
+                    if(awdlScanUidMismatches!=UINT32_MAX)++awdlScanUidMismatches;
+                    awdlScanPublish();break;
+                }
+                awdlScanPublish();
+                if(awdlScanPlan.active && notif->status!=IWM_SCAN_OFFLOAD_COMPLETED){
+                    awdlScanPlan.clear();
+                    if(sc->sc_ic.ic_event_handler)sc->sc_ic.ic_event_handler(&sc->sc_ic,IEEE80211_EVT_SCAN_FAILED,nullptr);
+                }
+#endif
                 iwm_endscan(sc);
                 break;
             }
@@ -1406,6 +1469,9 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
                 SYNC_RESP_STRUCT(notif, pkt, struct iwm_time_event_notif *);
 #ifdef AIRPORT_WCL
                 awdlRocNotify(pkt->data, iwm_rx_packet_payload_len(pkt));
+#ifdef AIRPORT_VTD
+                awdlSharedTimeEventNotify(pkt->data, iwm_rx_packet_payload_len(pkt));
+#endif
 #endif
                 
                 if (sc->sc_time_event_uid != le32toh(notif->unique_id))
@@ -1437,6 +1503,7 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
                 break;
             }
                 
+            case IWM_WIDE_ID(IWM_REGULATORY_AND_NVM_GROUP, IWM_LARI_CONFIG_CHANGE):
             case IWM_WIDE_ID(IWM_DATA_PATH_GROUP, IWM_DQA_ENABLE_CMD):
                 break;
 
@@ -1460,6 +1527,9 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
          * received frame to the driver.
          */
         if (handled && !(qid & (1 << 7))) {
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+            awdlCoexistResourceAck(pkt,len);
+#endif
             iwm_cmd_done(sc, qid, idx, code);
         }
         

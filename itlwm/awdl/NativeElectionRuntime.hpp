@@ -30,18 +30,29 @@ IOReturn ItlIwm::awdlNativeElectionParams(const void *payload,size_t length,OSOb
     }
     ItlAwdl::NativeElectionParams params;
     if(!ItlAwdl::parseNativeElectionParams(payload,length,params))return kIOReturnBadArgument;
-    if(!owner||dmaDetaching||!awdlNativeSearchEnabled()||!awdlNativeSearch.active()||
+    bool matchingTransport=awdlNativeControlTx.epoch==awdlNativeSearch.epoch&&awdlNativeControlTx.generation==uint32_t(com.sc_generation);
+    bool backendReady=awdlNativeSearchEnabled(),roleReady=awdlNativeSyncRoleReady();
+#ifdef AIRPORT_VTD
+    if(awdlSharedNative.active){
+        matchingTransport=awdlSharedNativeRoleReady(false,true);
+        backendReady=roleReady=matchingTransport;
+    }
+#endif
+    if(!owner||dmaDetaching||!backendReady||!awdlNativeSearch.active()||
        awdlNativeSearch.phase!=ItlAwdl::NativeSearchOwner::Phase::Searching||
-       !awdlNativeSyncRoleReady()||
-       awdlNativeControlTx.epoch!=awdlNativeSearch.epoch||
-       awdlNativeControlTx.generation!=uint32_t(com.sc_generation)||
+       !roleReady||
+       !matchingTransport||
        !ItlNativeControlRoleAllowed(getController(),owner,awdlNativeSearch.epoch,false))
         return kIOReturnNotReady;
-    // The current host scheduler implements only the measured local-master,
-    // equal-metric profile. Reject any other election tree instead of claiming
-    // that an unimplemented remote-master schedule was applied.
-    if(memcmp(params.master,awdlNativeSearch.local,6)||
-       params.masterMetric!=params.selfMetric||
+    // A remote tree must match the current measured parent and its metric.
+    bool followsPeer=false;
+#ifdef AIRPORT_VTD
+    ItlAwdl::SharedFollowerWindow root;
+    if(awdlSharedNative.active && awdlSharedNative.currentFollower(itlAwdlRocNowNs(),root))
+        followsPeer=!memcmp(params.master,root.tree.masterAddress,6)&&params.masterMetric==root.tree.masterMetric;
+#endif
+    if((!followsPeer && (memcmp(params.master,awdlNativeSearch.local,6)||
+       params.masterMetric!=params.selfMetric))||
        (awdlNativeElectionMetricValid&&
         awdlNativeElectionMetricRequested!=params.selfMetric))
         return kIOReturnUnsupported;
@@ -73,13 +84,16 @@ IOReturn ItlIwm::awdlNativeElectionMetric(const void *payload,size_t length,OSOb
        !awdlNativeSearch.matches(awdlNativeSearch.epoch)||
        ItlAwdl::gDataPort.owner!=owner||ItlAwdl::gDataPort.releasePending)
         return kIOReturnNotReady;
+#ifdef AIRPORT_VTD
+    if(awdlSharedNative.active)awdlSharedNative.selfMetric=metric.metric;
+#endif
     awdlNativeElectionMetricRequested=metric.metric;
     awdlNativeElectionMetricOverride=metric.overrideMetric;
     awdlNativeElectionMetricValid=true;
     // Once a local-master election is active, its two equal metrics follow the
     // native metric update and are consumed by the next real PSF/MIF frame.
     if(awdlNativeElectionValid){
-        awdlNativeElectionRootMetric=metric.metric;
+        if(!memcmp(awdlNativeElectionMaster,awdlNativeSearch.local,6))awdlNativeElectionRootMetric=metric.metric;
         awdlNativeElectionSelfMetric=metric.metric;
     }
     awdlNativeElectionPublish();

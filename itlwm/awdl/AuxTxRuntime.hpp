@@ -50,7 +50,7 @@ bool ItlIwm::awdlAuxTxDrain() { return !awdlAuxTx.pending; }
 void ItlIwm::awdlAuxTxStart(bool dataOnly) {
     using C = ItlAwdlProbeCounters;
     auto &umi = gItlNativeUmi;
-    const bool umiReady = umi.owner == this && umi.pending && !umi.flight;
+    const bool umiReady = umi.owner == this && !umi.sharedEpoch && umi.pending && !umi.flight;
     if ((!awdlAuxTxEnabled && !umiReady) || !awdlProbeCounters) return;
     uint8_t raw[ItlAwdl::kSyncTemplateCapacity];
     uint8_t frame[1536];
@@ -246,12 +246,11 @@ bool ItlIwm::awdlAuxTxComplete(unsigned qid, unsigned idx, uint32_t status) {
     // Queue ownership is gone at this point. A failed frame must not stop the
     // bounded experiment; counters retain the failure while the next ROC gets
     // one fresh frame.
-    if (gItlNativeUmi.owner == this && gItlNativeUmi.flight) {
-        const bool success = code == IWM_TX_STATUS_SUCCESS || code == IWM_TX_STATUS_DIRECT_DONE;
+    if (gItlNativeUmi.owner == this && !gItlNativeUmi.sharedEpoch && gItlNativeUmi.flight) {
         gItlNativeUmi.pending = gItlNativeUmi.flight = false;
         gItlNativeUmi.length = 0;
         gItlNativeUmi.deadlineNs = 0;
-        if (success) ++gItlNativeUmi.completed; else ++gItlNativeUmi.failed;
+        if (code == IWM_TX_STATUS_SUCCESS) ++gItlNativeUmi.completed; else ++gItlNativeUmi.failed;
         awdlNativeUmiPublish();
         awdlAuxTx.recycle();
     } else if (awdlTemplateTxEnabled) {
@@ -275,7 +274,7 @@ void ItlIwm::awdlAuxTxTick() {
     auto &probe=ItlAwdl::gSingleDataProbe;const auto phase=probe.phase;const auto reason=probe.reason;
     probe.tick(com.sc_generation,itlAwdlRocNowNs());
     const uint64_t now = itlAwdlRocNowNs();
-    if (gItlNativeUmi.owner == this && !gItlNativeUmi.flight &&
+    if (gItlNativeUmi.owner == this && !gItlNativeUmi.sharedEpoch && !gItlNativeUmi.flight &&
         (gItlNativeUmi.pending || gItlNativeUmi.deadlineNs) &&
         now >= gItlNativeUmi.deadlineNs) {
         ++gItlNativeUmi.dropped;
@@ -284,11 +283,11 @@ void ItlIwm::awdlAuxTxTick() {
         gItlNativeUmi.deadlineNs = 0;
         awdlNativeUmiPublish();
     }
-    if(!awdlAuxTx.pending&&gItlNativeUmi.owner==this&&
+    if(!awdlAuxTx.pending&&gItlNativeUmi.owner==this&&!gItlNativeUmi.sharedEpoch&&
        gItlNativeUmi.pending&&!gItlNativeUmi.flight)awdlAuxTxStart();
     if(awdlAuxTxEnabled&&!awdlAuxTx.pending&&probe.phase==ItlAwdl::SingleDataPhase::Armed)awdlAuxTxStart(true);
     if(probe.phase!=phase||probe.reason!=reason||probe.lastBlockReason!=probe.publishedBlockReason)awdlSingleDataProbePublish();
-    const bool nativeUmi = gItlNativeUmi.owner == this &&
+    const bool nativeUmi = gItlNativeUmi.owner == this && !gItlNativeUmi.sharedEpoch &&
         (gItlNativeUmi.pending || gItlNativeUmi.flight);
     if ((!awdlAuxTxEnabled && !nativeUmi) || !awdlAuxTx.pending ||
         awdlAuxTx.generation != uint32_t(com.sc_generation)) return;

@@ -950,6 +950,7 @@ enum iwm_msix_ivar_for_cause {
 #define IWM_UCODE_TLV_CAPA_EXTEND_SHARED_MEM_CFG    80
 #define IWM_UCODE_TLV_CAPA_LQM_SUPPORT            81
 
+#define IWM_UCODE_TLV_CAPA_CHINA_22_REG_SUPPORT 117
 #define IWM_NUM_UCODE_TLV_CAPA 128
 
 /* The default calibrate table size if not specified by firmware file */
@@ -1912,6 +1913,9 @@ struct iwm_agn_scd_bc_tbl {
 #define IWM_MAX_TID_COUNT      8
 #define IWM_FIRST_AGG_TX_QUEUE IWM_DQA_MIN_DATA_QUEUE
 #define IWM_LAST_AGG_TX_QUEUE  (IWM_FIRST_AGG_TX_QUEUE + IWM_MAX_TID_COUNT - 1)
+#define IWM_AWDL_PEER_QUEUE    (IWM_LAST_AGG_TX_QUEUE + 1)
+#define IWM_AWDL_AGG_QUEUE     (IWM_AWDL_PEER_QUEUE + 1)
+#define IWM_AWDL_PEER_STA      5
 
 /* legacy non-DQA queues; the legacy command queue uses a different number! */
 #define IWM_OFFCHANNEL_QUEUE    8
@@ -6491,6 +6495,8 @@ iwm_cmd_id(uint8_t opcode, uint8_t groupid, uint8_t version)
 }
 
 /* make uint16_t wide id out of uint8_t group and opcode */
+#define IWM_REGULATORY_AND_NVM_GROUP 0x0c
+#define IWM_LARI_CONFIG_CHANGE 0x01
 #define IWM_WIDE_ID(grp, opcode) ((grp << 8) | opcode)
 
 struct iwm_cmd_header {

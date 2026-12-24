@@ -15,7 +15,7 @@ struct NativeSearchOwner {
  uint32_t generation=0;
  uint32_t stopReason=0;
  uint8_t local[6]={};
- bool stopRequested=false,expired=false,configuredOnce=false;
+ bool stopRequested=false,expired=false,configuredOnce=false,systemManaged=false;
  int32_t failure=0;
  bool receiveValidation()const{return deadlineNs>startNs&&deadlineNs-startNs>nativeReceiveLimit(false)&&deadlineNs-startNs<=nativeReceiveLimit(true);}
  bool active()const{return phase>=Phase::Starting&&phase<=Phase::Recovering;}

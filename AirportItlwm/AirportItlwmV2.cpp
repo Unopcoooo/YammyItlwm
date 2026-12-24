@@ -16,6 +16,7 @@
 #include "../itlwm/awdl/PeerTable.hpp"    // Probe53: real peer-cache capacity
 #include "../itlwm/awdl/SyncTemplate.hpp"
 #include "../itlwm/awdl/TemplateRuntime.hpp"
+#include "../itlwm/awdl/NativeChannel.hpp"
 #include <IOKit/IOUserClient.h>
 #include "ItlAwdlResources.hpp"
 #include "../itlwm/awdl/DataDriver.hpp"
@@ -70,6 +71,87 @@ extern "C" errno_t ItlIfnetSetEflags(ifnet_t,uint32_t,uint32_t) __asm__("_ifnet_
 extern "C" IO80211VirtualInterface *ItlNativePmVirtualInterface(void *)
     __asm__("__ZN18IO80211PeerManager19getVirtualInterfaceEv");
 static_assert(APPLE80211_VIF_AWDL == 6, "Sequoia target AWDL role ABI");
+
+using NativeLayout = ItlAbi::Layout24H32;
+static_assert(NativeLayout::MaxPayload==ItlAwdl::kNativeUmiPayloadMax,"UMI payload");
+static_assert(sizeof(apple80211_awdl_oob_request)>=NativeLayout::RequestBytes,"OOB prefix");
+static_assert(__builtin_offsetof(apple80211_awdl_oob_request,data_len)==NativeLayout::RequestLength &&
+              __builtin_offsetof(apple80211_awdl_oob_request,data)==NativeLayout::RequestPointer,"OOB layout");
+extern const uintptr_t nativeSkywalkVtable[] __asm__("__ZTV23IO80211SkywalkInterface");
+extern const uintptr_t nativeVirtualVtable[] __asm__("__ZTV23IO80211VirtualInterface");
+extern const uintptr_t itlAwdlVtable[] __asm__("__ZTV16ItlAwdlInterface");
+// Boot identity and relocated kernel tables are immutable. Never reset a
+// successful check while a partially initialized child still needs free().
+static bool gVerifiedNativeAbi=false;
+bool ItlAbi::available(){return __atomic_load_n(&gVerifiedNativeAbi,__ATOMIC_ACQUIRE);}
+static bool itlNativePeerLayoutKnown(){return ItlAbi::available();}
+// IOStartIOKit publishes the immutable kernel version early. kern.osversion
+// can populate OS Build Version later. Never cache an early negative result.
+static NativeLayout::Check probeNativeLayout(AirportItlwm *owner,const char *phase){
+    using Check=NativeLayout::Check;
+    if(ItlAbi::available())return Check::Verified;
+#if defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_15_2
+    auto root=IORegistryEntry::getRegistryRoot();
+    auto kernelProp=root?root->copyProperty("IOKitBuildVersion"):nullptr;
+    auto kernel=OSDynamicCast(OSString,kernelProp);
+    const bool kernelOK=kernel && kernel->isEqualTo(NativeLayout::kernelName());
+    if(kernelProp)kernelProp->release();
+    auto prop=root?root->copyProperty("OS Build Version"):nullptr;
+    auto build=OSDynamicCast(OSString,prop);
+    const bool exact=build && build->isEqualTo(NativeLayout::buildName());
+    const bool present=prop!=nullptr;
+    if(prop)prop->release();
+    // Do not index a native table on an unrecognized kernel.
+    unsigned mask=0;
+    if(kernelOK && (!present || exact)){
+        mask=NativeLayout::anchorMismatch(nativeVirtualVtable+NativeLayout::PrefixWords,
+                                          itlAwdlVtable+NativeLayout::PrefixWords);
+        owner->setProperty("AWDLAbiAnchorMismatchMask",mask,32);
+    }
+    const auto state=NativeLayout::check(kernelOK,present,exact,mask);
+    owner->setProperty(phase,state==Check::Verified?"verified":
+        state==Check::BuildPending?"waiting-for-build":
+        state==Check::BuildMismatch?"build-mismatch":
+        state==Check::KernelMismatch?"kernel-mismatch":"table-mismatch");
+    if(state==Check::Verified){
+        __atomic_store_n(&gVerifiedNativeAbi,true,__ATOMIC_RELEASE);
+        owner->setProperty("AWDLNativeLayoutVerified",true);
+    }
+    return ItlAbi::available()?Check::Verified:state;
+#else
+    return Check::KernelMismatch;
+#endif
+}
+bool AirportItlwm::verifyNativeLayout(const char *phase){
+    return probeNativeLayout(this,phase)==NativeLayout::Check::Verified;
+}
+#ifdef AIRPORT_WCL
+// Both OOB methods take a private snapshot before any property publication,
+// queue submission or parse. The interface lock excludes our own stop path.
+// The native owner must serialize its updates on this same workloop gate.
+struct NativeOobCopy {
+    NativeLayout::Snapshot *data=nullptr;
+    NativeOobCopy()=default;
+    NativeOobCopy(const NativeOobCopy&)=delete;
+    NativeOobCopy &operator=(const NativeOobCopy&)=delete;
+    ~NativeOobCopy(){if(data)IOFree(data,sizeof(*data));}
+    bool take(ItlAwdlInterface *v,OSObject *manager,const apple80211_awdl_oob_request *r){
+        if(!itlNativePeerLayoutKnown() || !v->probeBSDLock || !manager || !r || data)return false;
+        data=static_cast<NativeLayout::Snapshot*>(IOMalloc(sizeof(*data)));
+        if(!data)return false;
+        auto loop=v->getWorkLoop();
+        if(!loop || !loop->inGate() || v->isInactive())return false;
+        IOLockLock(v->probeBSDLock);
+        bool ok=!v->probeStopDone && !v->probeControlPin.closing &&
+            ItlAwdl::gDataPort.owner==v && !ItlAwdl::gDataPort.releasePending &&
+            NativeLayout::peer<OSObject>(v)==manager &&
+            NativeLayout::capture(manager,r,sizeof(*r),*data) &&
+            NativeLayout::peer<OSObject>(v)==manager;
+        IOLockUnlock(v->probeBSDLock);
+        return ok;
+    }
+};
+#endif
 
 static int gItlAwdlNameClears = 0;
 static bool gItlAwdlControlProbe = false;
@@ -180,8 +262,7 @@ static uint32_t gItlAwdlTrafficRegistrations = 0;
 // peer-table capacity (ItlAwdl::kMaxPeers) for the cache-size query.
 static uint32_t gItlAwdlElectionId = 0;
 static bool gItlAwdlElectionIdValid = false;
-static apple80211_awdl_sync_channel_sequence gItlAwdlChannelSequence = {};
-static bool gItlAwdlChannelSequenceValid = false;
+
 // Role configuration is not backend readiness; no sync-state shadow.
 static apple80211_awdl_presence_mode gItlAwdlPresenceMode = {APPLE80211_VERSION, 4};
 static uint32_t gItlAwdlMasterChannel = 6;
@@ -247,8 +328,10 @@ IOReturn ItlAwdlInterface::getAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(
 {
     recordProtocol(9);
     if (!data) return kIOReturnBadArgument;
-    *data = gItlAwdlChannelSequenceValid ? gItlAwdlChannelSequence :
-        apple80211_awdl_sync_channel_sequence{};
+    static_assert(sizeof(nativeSequence)==sizeof(*data),"native channel sequence ABI");
+    if(!ItlAwdl::templateLock())return kIOReturnBusy;
+    memcpy(data,nativeSequence,sizeof(*data));
+    ItlAwdl::templateUnlock();
     data->version = APPLE80211_VERSION;
     return kIOReturnSuccess;
 }
@@ -342,39 +425,22 @@ IOReturn ItlAwdlInterface::setAWDL_OOB_REQUEST(apple80211_awdl_oob_request *requ
     if (!hal || !hal->awdlNativeControlReadable(loop) ||
         ItlAwdl::gDataPort.owner != this || ItlAwdl::gDataPort.releasePending)
         return finish(kIOReturnNotReady, 2);
+    if (!itlNativePeerLayoutKnown())return finish(kIOReturnUnsupported, 9);
     auto manager = probeCopyPeerManager();
     if (!manager) return finish(kIOReturnNotReady, 3);
-    const bool nativeManager = !strcmp(manager->getMetaClass()->getClassName(),
-                                       "IO80211AWDLPeerManager") &&
-        ItlNativePmVirtualInterface(manager) == this;
-    if (!nativeManager) {
-        manager->release();
-        return finish(kIOReturnNotReady, 4);
-    }
-    const uint8_t *priv = nullptr;
-    memcpy(&priv, reinterpret_cast<const uint8_t *>(manager) + 0x20, sizeof(priv));
-    const auto header = reinterpret_cast<const uint8_t *>(request);
-    uint16_t length = 0;
-    const uint8_t *supplied = nullptr;
-    memcpy(&length, header + 0x28, sizeof(length));
-    memcpy(&supplied, header + 0x30, sizeof(supplied));
-    uint32_t liveLength = 0;
-    if (priv) memcpy(&liveLength, priv + 0x2808, sizeof(liveLength));
-    const bool valid = priv && supplied == priv + 0x2358 && length &&
-        length <= ItlAwdl::kNativeUmiPayloadMax && liveLength == length &&
-        ItlAwdl::nativeUmiUnicast(header + 4);
-    if (!valid) {
-        manager->release();
-        return finish(kIOReturnUnsupported, 5);
-    }
-    setProperty("AWDLNativeUmiRequestPeer", const_cast<uint8_t *>(header + 4), 6);
-    const auto result = hal->awdlNativeUmiRequest(header + 4, supplied, length, 1);
+    NativeOobCopy snapshot;
+    const bool valid=snapshot.take(this,manager,request);
     manager->release();
+    if(!valid || !ItlAwdl::nativeUmiUnicast(snapshot.data->peer))return finish(kIOReturnUnsupported,5);
+    const auto header=snapshot.data->peer;
+    const auto length=snapshot.data->length;
+    const auto result=hal->awdlNativeUmiRequest(header,snapshot.data->bytes,length,1);
+    setProperty("AWDLNativeUmiRequestPeer",header,6);
     setProperty("AWDLNativeUmiRequestResult", uint32_t(result), 32);
     setProperty("AWDLNativeUmiRequestLength", length, 16);
     if (result != kIOReturnSuccess) return finish(result, 6);
     IOLog("itlwm-awdl: queued native UMI for %02x:%02x:%02x:%02x:%02x:%02x (%u bytes)\n",
-          header[4], header[5], header[6], header[7], header[8], header[9], length);
+          header[0], header[1], header[2], header[3], header[4], header[5], length);
     return finish(kIOReturnSuccess, 7);
 #else
     return finish(kIOReturnUnsupported, 8);
@@ -433,14 +499,21 @@ IOReturn ItlAwdlInterface::setAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(
     setProperty("AWDLProbeSequenceFill", data->fill_channel, 8);
     if(!ItlAwdl::templateLock())return kIOReturnBusy;
     auto &sync=ItlAwdl::gTemplateRuntime.sync;
-    if(!ItlAwdl::decodeNativeSequence(reinterpret_cast<const uint8_t *>(data),sizeof(*data),sync)){
-        ItlAwdl::templateUnlock();return kIOReturnUnsupported;
+    const auto raw=reinterpret_cast<const uint8_t *>(data);
+    if(!ItlAwdl::decodeNativeSequence(raw,sizeof(*data),sync)){
+        if(ItlAwdl::nativeSharedSequenceValid(raw,sizeof(*data))){
+            sync.count=0; // The fixed-channel template backend cannot schedule this request.
+        }else{
+            ItlAwdl::templateUnlock();
+            setProperty("AWDLRuntimeRejectedNativeSequence", data, sizeof(*data));
+            return kIOReturnUnsupported;
+        }
     }
+    memcpy(nativeSequence,raw,sizeof(nativeSequence));
     ++ItlAwdl::gTemplateRuntime.syncRevision;
     ItlAwdl::templateUnlock();
     setProperty("AWDLRuntimeNativeSequence",data,sizeof(*data));
-    gItlAwdlChannelSequence = *data;
-    gItlAwdlChannelSequenceValid = true;
+
     return kIOReturnSuccess;
 }
 
@@ -669,7 +742,7 @@ IOReturn ItlAwdlInterface::setMacAddress(ether_addr &address)
 }
 
 void ItlAwdlInterface::postAvailabilityWindowEvent(bool start, uint32_t firmwareStartGp2,
-                                                    uint16_t awNumber)
+                                                    uint16_t awNumber, uint32_t channel,bool wide80)
 {
     const uint64_t address = getSelfMacAddr();
     if (!address)
@@ -694,8 +767,11 @@ void ItlAwdlInterface::postAvailabilityWindowEvent(bool start, uint32_t firmware
     static volatile SInt32 starts = 0, ends = 0;
     if (start) {
         uint8_t event[36] = {};
+        const uint32_t channelFlags = channel == 0 ? 0 :
+            (channel <= 14 ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ) | (wide80?APPLE80211_C_FLAG_80MHZ:0);
         ItlAwdl::encodeAvailabilityWindowStart(
-            event, reinterpret_cast<const uint8_t *>(&address), firmwareStartGp2, awNumber);
+            event, reinterpret_cast<const uint8_t *>(&address), firmwareStartGp2, awNumber,
+            channel, channelFlags);
         const SInt32 count = static_cast<SInt32>(OSIncrementAtomic(&starts)) + 1;
         setProperty("AWDLTraceAwStartEventCount", static_cast<unsigned long long>(count), 32);
         setProperty("AWDLTraceAwStartGp2", firmwareStartGp2, 32);
@@ -745,10 +821,7 @@ OSDefineMetaClassAndStructors(ItlAwdlInterface, IO80211AWDLProtocol)
 // before checking it. Handle partial init and clean BPF exactly once here.
 void ItlAwdlInterface::free()
 {
-    if (ItlAwdl::gEngine.availabilityWindowContext == this) {
-        ItlAwdl::gEngine.availabilityWindowEvent = nullptr;
-        ItlAwdl::gEngine.availabilityWindowContext = nullptr;
-    }
+    // A bound data port owns a reference and withdraws its callback before unbind.
     // A bound filter holds this object until its last detached callback. Its
     // callbacks are drained by the matching base-interface detach before stop.
     if (probeBSDLock) {
@@ -760,10 +833,9 @@ void ItlAwdlInterface::free()
     probeFreeMarker = nullptr;
     if (marker)
         marker->setValue(1);
-    void *skywalkExpansion = nullptr;
-    void *virtualExpansion = nullptr;
-    memcpy(&skywalkExpansion, reinterpret_cast<const uint8_t *>(this) + 0x110, sizeof(void *));
-    memcpy(&virtualExpansion, reinterpret_cast<const uint8_t *>(this) + 0x118, sizeof(void *));
+    // Only a verified factory can construct this class, including failed init.
+    const auto skywalkExpansion=itlNativePeerLayoutKnown()?NativeLayout::expansion(this):nullptr;
+    const auto virtualExpansion=itlNativePeerLayoutKnown()?NativeLayout::field<uint8_t>(this,NativeLayout::VirtualExpansion):nullptr;
     if (virtualExpansion && !probeBpfFreed)
         IO80211VirtualInterface::freeBpfResources();
     if (skywalkExpansion)
@@ -787,7 +859,7 @@ struct ItlAwdlBSDControl {
     bool closing;
     uint32_t calls;
     uint32_t multicastCalls;
-    uint32_t outputCalls,outputQueued,outputRejected;
+    uint32_t outputCalls,outputQueued,outputRejected,uploadQueueDrops;
 };
 
 // OpenBSD net80211 also defines ifmediareq (64-bit media words) and the
@@ -832,16 +904,31 @@ static errno_t awdlBSDDataOutput(void *cookie,ifnet_t interface,protocol_family_
     IOLockLock(owner->probeBSDLock);
     owner->setProperty("AWDLBSDOutputQueued",result?context->outputQueued:++context->outputQueued,32);
     owner->setProperty("AWDLBSDOutputRejected",result?++context->outputRejected:context->outputRejected,32);
-    owner->setProperty("AWDLBSDOutputLastError",uint32_t(result),32);
+    const bool queueDrop=result==EJUSTRETURN;
+    if(queueDrop)owner->setProperty("AWDLBSDUploadQueueDrops",++context->uploadQueueDrops,32);
+    owner->setProperty("AWDLBSDOutputLastError",uint32_t(queueDrop?ENOBUFS:result),32);
     IOLockUnlock(owner->probeBSDLock);
     owner->release();
-    if(result)return result; // DLIL frees on error; our queue has not consumed the mbuf.
-    mbuf_freem(*packet);*packet=nullptr;return EJUSTRETURN; // A private byte copy is queued.
+    if(result && !queueDrop)return result; // DLIL owns the mbuf on error.
+    // EJUSTRETURN consumes the packet before the legacy ifnet transmit path.
+    if (!result)
+        ifnet_stat_increment_out(interface, 1, mbuf_pkthdr_len(*packet), 0);
+    mbuf_freem(*packet);*packet=nullptr;return EJUSTRETURN;
 }
 
-static int awdlBSDDataInput(OSObject *object,const uint8_t *eth,size_t n)
+struct ItlBsdInputStats {
+    unsigned calls=0,submitted=0;
+    int lastError=0;
+    void publish(ItlAwdlInterface *owner) const {
+        if(!calls)return;
+        static volatile SInt32 totalCalls=0,totalSubmitted=0;
+        owner->setProperty("AWDLBSDInputCalls",uint32_t(OSAddAtomic(calls,&totalCalls))+calls,32);
+        if(submitted)owner->setProperty("AWDLBSDInputSubmitted",uint32_t(OSAddAtomic(submitted,&totalSubmitted))+submitted,32);
+        owner->setProperty("AWDLBSDInputLastError",uint32_t(lastError),32);
+    }
+};
+static int awdlDeliverBsdPacket(ItlAwdlInterface *owner,const uint8_t *eth,size_t n,ItlBsdInputStats &stats)
 {
-    auto owner=OSDynamicCast(ItlAwdlInterface,object);
     if(!owner||!eth||n<54||n>ItlAwdl::kEtherDataMax||ItlAwdl::dataBe16(eth+12)!=0x86dd)return EINVAL;
     auto interface=owner->probeCopyBoundBSD();if(!interface)return ENETDOWN;
     mbuf_t packet=nullptr;unsigned chunks=1;
@@ -852,15 +939,25 @@ static int awdlBSDDataInput(OSObject *object,const uint8_t *eth,size_t n)
         if(!result){
             mbuf_pkthdr_setheader(packet,mbuf_data(packet));mbuf_adj(packet,14);
             // KPI consumes/frees the packet even on error. Never free it twice.
-            auto input=packet;packet=nullptr;result=ifnet_input(interface,input,nullptr);
+            struct ifnet_stat_increment_param counts = {};
+            counts.packets_in = 1;
+            counts.bytes_in = static_cast<uint32_t>(n);
+            auto input=packet;packet=nullptr;result=ifnet_input(interface,input,&counts);
         }
     }
     if(packet)mbuf_freem(packet);
     ItlIfnetRelease(interface);
-    static volatile SInt32 calls=0,delivered=0;
-    owner->setProperty("AWDLBSDInputCalls",uint32_t(OSIncrementAtomic(&calls))+1,32);
-    if(!result)owner->setProperty("AWDLBSDInputSubmitted",uint32_t(OSIncrementAtomic(&delivered))+1,32);
-    owner->setProperty("AWDLBSDInputLastError",uint32_t(result),32);
+    ++stats.calls;
+    if(!result)++stats.submitted;
+    stats.lastError=result;
+    return result;
+}
+static int awdlBSDDataInput(OSObject *object,const uint8_t *eth,size_t n)
+{
+    auto owner=OSDynamicCast(ItlAwdlInterface,object);
+    ItlBsdInputStats stats;
+    const int result=awdlDeliverBsdPacket(owner,eth,n,stats);
+    stats.publish(owner);
     return result;
 }
 
@@ -1041,12 +1138,8 @@ void ItlAwdlInterface::probeUnbindBSDControl()
 
 bool ItlAwdlInterface::probeHasPeerManager() const
 {
-    const uint8_t *expansion = nullptr;
-    void *peer = nullptr;
-    memcpy(&expansion, reinterpret_cast<const uint8_t *>(this) + 0x110, sizeof(expansion));
-    if (expansion)
-        memcpy(&peer, expansion + 0x28, sizeof(peer));
-    return peer != nullptr;
+    // Presence only. Start/stop probes run under exclusive lifecycle ownership.
+    return itlNativePeerLayoutKnown() && NativeLayout::peer<OSObject>(this);
 }
 
 // These target-pinned native getters only read state; they never configure or enable AWDL.
@@ -1088,11 +1181,25 @@ bool ItlAwdlInterface::probeNativeControlClose(){
 }
 
 OSObject *ItlAwdlInterface::probeCopyPeerManager(bool requireActive){
-    if(probeStopDone||(requireActive&&isInactive())||!getWorkLoop()||!getWorkLoop()->inGate())return nullptr;
-    const uint8_t *expansion=nullptr;OSObject *peer=nullptr;
-    memcpy(&expansion,reinterpret_cast<const uint8_t *>(this)+0x110,sizeof(expansion));
-    if(expansion)memcpy(&peer,expansion+0x28,sizeof(peer));
+    auto loop=getWorkLoop();
+    if(!itlNativePeerLayoutKnown() || !loop || !loop->inGate() || !probeBSDLock ||
+       (requireActive && isInactive()))return nullptr;
+    // Stop publishes closing on this lock before clearing the native slot.
+    // No allocations, property calls, gate sleeps or native getters under it.
+    IOLockLock(probeBSDLock);
+    auto peer=(!probeStopDone && !probeControlPin.closing)?NativeLayout::peer<OSObject>(this):nullptr;
     if(peer)peer->retain();
+    IOLockUnlock(probeBSDLock);
+    if(!peer)return nullptr;
+    auto meta=peer->getMetaClass();
+    if(!meta || !meta->getClassName() || strcmp(meta->getClassName(),"IO80211AWDLPeerManager") ||
+       ItlNativePmVirtualInterface(peer)!=this || (requireActive && isInactive())){
+        peer->release();return nullptr;
+    }
+    IOLockLock(probeBSDLock);
+    const bool current=!probeStopDone && !probeControlPin.closing && NativeLayout::peer<OSObject>(this)==peer;
+    IOLockUnlock(probeBSDLock);
+    if(!current){peer->release();return nullptr;}
     return peer;
 }
 
@@ -1116,6 +1223,7 @@ IOReturn ItlAwdlInterface::setAWDL_OOB_AUTO_REQUEST(apple80211_awdl_oob_request 
         setProperty("AWDLNativeUmiAutoEntryResult", uint32_t(result), 32);
         return result;
     };
+    if(!itlNativePeerLayoutKnown())return finish(kIOReturnUnsupported,9);
     OSIncrementAtomic(&gServiceMifStages[0]);
     const auto revision=ItlAwdl::invalidateOob();
 #ifdef AIRPORT_WCL
@@ -1128,40 +1236,57 @@ IOReturn ItlAwdlInterface::setAWDL_OOB_AUTO_REQUEST(apple80211_awdl_oob_request 
     if(!hal||!hal->awdlNativeControlReadable(loop)||ItlAwdl::gDataPort.owner!=this||
        ItlAwdl::gDataPort.releasePending)return finish(kIOReturnUnsupported,2);
     auto &d=hal->awdlNativeDiscovery;
-    if(!d.open||d.closed||d.owner!=reinterpret_cast<uintptr_t>(this)||
-       d.epoch!=hal->awdlNativeSearch.epoch)return finish(kIOReturnUnsupported,3);
+    bool sharedPending=false;
+#ifdef AIRPORT_VTD
+    sharedPending=hal->awdlSharedNative.active&&!d.open&&
+        hal->awdlSharedNativeCurrent()&&controller->awdlControlAllowsWarmParams(this,hal->awdlSharedNative.epoch);
+#endif
+    if(!sharedPending&&(!d.open||d.closed||d.owner!=reinterpret_cast<uintptr_t>(this)||
+       d.epoch!=hal->awdlNativeSearch.epoch))return finish(kIOReturnUnsupported,3);
     OSIncrementAtomic(&gServiceMifStages[2]);
     auto pm=probeCopyPeerManager();
     if(!pm)return finish(kIOReturnUnsupported,4);
-    const uint8_t *supplied=nullptr;
     size_t count=0;
     bool offered=false;
     if(!strcmp(pm->getMetaClass()->getClassName(),"IO80211AWDLPeerManager")&&
-       ItlNativePmVirtualInterface(pm)==this&&ItlNativeAwdlConfigured(pm)){
+       ItlNativePmVirtualInterface(pm)==this&&(ItlNativeAwdlConfigured(pm)||
+          (sharedPending&&ItlNativeAwdlConfigureInProgress(pm)))){
         OSIncrementAtomic(&gServiceMifStages[3]);
-        const uint8_t *priv=nullptr;
-        memcpy(&priv,reinterpret_cast<const uint8_t *>(pm)+0x20,sizeof(priv));
-        const auto header=reinterpret_cast<const uint8_t *>(request);
-        count=ItlAwdl::dataLe16(header+0x28);
-        memcpy(&supplied,header+0x30,sizeof(supplied));
-        uint32_t liveLength=0;
-        if(priv&&count&&count<=1200&&supplied==priv+0x2358){
-            memcpy(&liveLength,priv+0x2808,sizeof(liveLength));
-            if(liveLength==count){
-                uint64_t now=0;absolutetime_to_nanoseconds(mach_absolute_time(),&now);
-                OSIncrementAtomic(&gServiceMifStages[4]);
-                // Parse a private, immutable copy. Never parse changing length fields twice
-                // in a buffer owned by another component.
-                OSData *sample=OSData::withBytes(priv+0x2358,unsigned(count));
-                if(sample){
-                    const auto bytes=static_cast<const uint8_t *>(sample->getBytesNoCopy());
-                    if(d.matches(reinterpret_cast<uintptr_t>(this),hal->awdlNativeSearch.epoch,d.generation,now)&&
-                       d.mifService.offer(bytes,count,d.local,revision,d.epoch,d.generation,now)){
-                        OSIncrementAtomic(&gServiceMifStages[5]);
-                        offered=true;
+        NativeOobCopy snapshot;
+        if(snapshot.take(this,pm,request)){
+            count=snapshot.data->length;
+            uint64_t now=0;absolutetime_to_nanoseconds(mach_absolute_time(),&now);
+            OSIncrementAtomic(&gServiceMifStages[4]);
+            const auto bytes=snapshot.data->bytes;
+            bool accepted=false;
+            bool sharedLocalTemplate=false;
+#ifdef AIRPORT_VTD
+            const auto &shared=hal->awdlSharedNative;
+            sharedLocalTemplate=shared.active && !shared.stopping && shared.systemManaged &&
+                shared.owner==reinterpret_cast<uintptr_t>(this) && shared.ticket.generation==hal->com.sc_generation &&
+                (sharedPending || shared.epoch==d.epoch);
+            if(sharedPending){auto &n=hal->awdlSharedNative;
+                accepted=n.pendingService.offer(bytes,count,n.local,revision,n.epoch,n.ticket.generation,now,sharedLocalTemplate);
+            }else
+#endif
+            accepted=d.matches(reinterpret_cast<uintptr_t>(this),hal->awdlNativeSearch.epoch,d.generation,now)&&
+                d.mifService.offer(bytes,count,d.local,revision,d.epoch,d.generation,now,sharedLocalTemplate);
+            // Preserve the election addresses of a rejected PM update for boot comparison.
+            if(!accepted){
+                for(size_t at=0;at+3<=count;){
+                    const size_t len=ItlAwdl::dataLe16(bytes+at+1);
+                    if(len>count-at-3)break;
+                    if(bytes[at]==24 && len==40){
+                        uint8_t addresses[12];memcpy(addresses,bytes+at+3,sizeof(addresses));
+                        setProperty("AWDLLastRejectedServiceTree",addresses,sizeof(addresses));
+                        break;
                     }
-                    sample->release();
+                    at+=3+len;
                 }
+            }
+            if(accepted){
+                OSIncrementAtomic(&gServiceMifStages[5]);
+                offered=true;
             }
         }
     }
@@ -1379,12 +1504,30 @@ IOReturn AirportItlwm::awdlDataDispatch(ItlAwdlDataCall &call)
     auto gate=_fCommandGate;auto loop=_fWorkloop;
     if(!gate||!loop)return kIOReturnNotReady;
     gate->retain();loop->retain();
+    call.externalBsdWriter=call.kind==ItlAwdlDataCall::BsdTx && !loop->onThread() && !loop->inGate();
     const IOReturn status=gate->runAction([](OSObject *object,void *arg,void*,void*,void*)->IOReturn{
         auto self=static_cast<AirportItlwm *>(object);auto &call=*static_cast<ItlAwdlDataCall *>(arg);
         auto &port=ItlAwdl::gDataPort;
         if(call.kind==ItlAwdlDataCall::Bind){
             auto interface=OSDynamicCast(ItlAwdlInterface,call.owner);
             if(!interface||interface->getProvider()!=self||!port.bind(call.owner,call.pool,call.tx,call.rx,call.local))return kIOReturnNotReady;
+            // Publish only after bind retained the interface, on the same gate
+            // as the radio callbacks. Failed factories cannot replace a live owner.
+            if(interface->probeFactoryCreated){
+                auto &engine=ItlAwdl::gEngine;
+                engine.availabilityWindowContext=interface;
+                engine.availabilityWindowEvent=[](void *context,bool start,uint32_t gp2,
+                                                  uint16_t aw,unsigned channel,bool wide){
+                    auto v=static_cast<ItlAwdlInterface *>(context);
+                    auto &port=ItlAwdl::gDataPort;
+                    if(!v || port.owner!=v || port.releasePending || v->probeStopDone || v->isInactive())return;
+                    auto loop=v->getWorkLoop();
+                    if(!loop || !loop->inGate())return;
+                    v->retain();
+                    v->postAvailabilityWindowEvent(start,gp2,aw,channel,wide);
+                    v->release();
+                };
+            }
             port.linkAction=call.linkAction;port.bsdInputAction=call.bsdInputAction;
             port.controlGuard=[](OSObject *owner,bool start)->bool{
                 auto interface=OSDynamicCast(ItlAwdlInterface,owner);
@@ -1398,6 +1541,10 @@ IOReturn AirportItlwm::awdlDataDispatch(ItlAwdlDataCall &call)
             port.stop(false,ECANCELED);
             auto hal=OSDynamicCast(ItlIwm,self->fHalService);
             if(hal){if(hal->awdlNativeSearchReserved())hal->awdlNativeSearchRequest(true);hal->awdlIbssNativeQuiesce();hal->awdlIbssNativeQueuesStop();}
+            if(ItlAwdl::gEngine.availabilityWindowContext==interface){
+                ItlAwdl::gEngine.availabilityWindowEvent=nullptr;
+                ItlAwdl::gEngine.availabilityWindowContext=nullptr;
+            }
             if(port.unbind())return kIOReturnSuccess;
             port.releasePending=true;return kIOReturnBusy;
         }
@@ -1429,6 +1576,13 @@ IOReturn AirportItlwm::awdlDataDispatch(ItlAwdlDataCall &call)
                     if(result==kIOReturnSuccess)hal->awdlNativeSyncRequested=true;
                     return result;
                 }
+#ifdef AIRPORT_VTD
+                if(hal->awdlSharedNative.active && hal->awdlSharedNative.systemManaged){
+                    if(!hal->awdlSharedNativeCurrent(true))return kIOReturnNotReady;
+                    hal->awdlNativeSyncRequested=true;
+                    return kIOReturnSuccess;
+                }
+#endif
                 const auto result=hal->awdlNativeSearchEnable();
                 if(result==kIOReturnSuccess)hal->awdlNativeSyncRequested=true;
                 return result;
@@ -1436,6 +1590,12 @@ IOReturn AirportItlwm::awdlDataDispatch(ItlAwdlDataCall &call)
             if(call.kind==ItlAwdlDataCall::NativeSyncDisable){
                 if(port.tx.enabled&&!port.nativeSession)return kIOReturnUnsupported;
                 if(hal)hal->awdlNativeSyncRequested=false;
+#ifdef AIRPORT_VTD
+                // The protocol request releases its own interest. System receive mode
+                // is held independently until sharingd withdraws the user's setting.
+                if(hal&&hal->awdlSharedNative.active&&hal->awdlSharedNative.systemManaged)return kIOReturnSuccess;
+                if(hal&&hal->awdlSharedNative.active){hal->awdlSharedNative.stopping=true;hal->awdlNativeDiscoveryStop();}
+#endif
                 // Native protocol disable retires only the native diagnostic
                 // session. The explicit host lease remains the data owner.
                 if(port.nativeSession||(hal&&hal->awdlIbssNativePending())){
@@ -1453,9 +1613,12 @@ IOReturn AirportItlwm::awdlDataDispatch(ItlAwdlDataCall &call)
         auto hal=OSDynamicCast(ItlIwm,self->fHalService);ItlAwdl::DataContext context;
         if(call.kind==ItlAwdlDataCall::BsdTx){
             if(!hal)return kIOReturnNotReady;
+            // The external BSD writer may release the gate to wait for a queue credit.
+            hal->retain();
             call.result=unsigned(hal->awdlNativeDiscovery.used&&!port.nativeSession?
-                hal->awdlNativeDiscoveryOffer(call.owner,static_cast<const uint8_t *>(call.packets),call.count):
+                hal->awdlNativeDiscoveryOffer(call.owner,static_cast<const uint8_t *>(call.packets),call.count,call.externalBsdWriter):
                 hal->awdlIbssNativeOfferBsd(static_cast<const uint8_t *>(call.packets),call.count));
+            hal->release();
             return kIOReturnSuccess;
         }
         if(call.kind==ItlAwdlDataCall::NativeReady&&hal&&hal->awdlNativeDiscovery.used&&
@@ -1542,11 +1705,12 @@ void ItlAwdlInterface::stop(IOService *provider)
     // Called by IOKit after the BSD client's didTerminate/finalize closes it.
     // Native stop then tears down the peer, logical link and retained pools.
     stopProbe(provider);
-    setProperty("AWDLProbeStopped", probeStopDone);
+    setProperty("AWDLProbeStopped", bool(probeStopDone));
 }
 
 bool ItlAwdlInterface::probeRegisterResources(IOService *provider, const ether_addr &address)
 {
+    if(!itlNativePeerLayoutKnown() || !provider || probeBSDLock || probeStopDone)return false;
     probeBSDLock = IOLockAlloc();
     if (!probeBSDLock)
         return false;
@@ -1582,11 +1746,7 @@ bool ItlAwdlInterface::probeRegisterResources(IOService *provider, const ether_a
             // initRegistrationInfo defaults to Ethernet media. This is a Wi-Fi
             // virtual interface; report its type without claiming a live link.
             const uint32_t media = kItlDarwinWifiMedia;
-            memcpy(info.bytes + 0x24, &media, sizeof(media));
-            memcpy(info.bytes + 0x28, &media, sizeof(media));
-            memcpy(info.bytes + 0x30, &prefix, sizeof(prefix));
-            memcpy(info.bytes + 0x38, &unit, sizeof(unit));
-            memcpy(info.bytes + 0x108, &address, sizeof(address));
+            NativeLayout::registration(info.bytes,media,prefix,unit,address);
             IOSkywalkPacketQueue *queues[] = {
                 reinterpret_cast<IOSkywalkPacketQueue *>(tx),
                 reinterpret_cast<IOSkywalkPacketQueue *>(rx)
@@ -1633,7 +1793,7 @@ void ItlAwdlInterface::stopProbe(IOService *provider)
     auto controller=OSDynamicCast(AirportItlwm,provider);
     if(controller){
         ItlAwdlDataCall call={ItlAwdlDataCall::Stop};call.owner=this;
-        if(controller->awdlDataDispatch(call)==kIOReturnBusy){
+        if(controller->awdlDataDispatch(call)!=kIOReturnSuccess){
             setProperty("AWDLDataStopPendingDMA",true);return;
         }
     }
@@ -1650,30 +1810,24 @@ void ItlAwdlInterface::stopProbe(IOService *provider)
     setProperty("AWDLDataStopPendingDMA",false);
     setProperty("AWDLProbeStopped",true);
     probeUnbindBSDControl();
-    uint8_t *expansion = nullptr;
-    memcpy(&expansion, reinterpret_cast<const uint8_t *>(this) + 0x110, sizeof(expansion));
-    OSObject *peer = nullptr;
-    if (expansion)
-        memcpy(&peer, expansion + 0x28, sizeof(peer));
+    if(!itlNativePeerLayoutKnown())return;
+    auto expansion=NativeLayout::expansion(this);
+    auto peer=NativeLayout::peer<OSObject>(this);
     if (peer) {
         IO80211VirtualInterface::stop(provider);
         probeBpfFreed = true; // Virtual stop already calls freeBpfResources.
         static_cast<IO80211Controller *>(provider)->setAwdlInterface(nullptr);
     } else if (expansion) {
-        CCPipe *pipe = nullptr;
-        OSObject *stream = nullptr;
-        memcpy(&pipe, expansion + 0x80, sizeof(pipe));
-        memcpy(&stream, expansion + 0x78, sizeof(stream));
+        // Detach both slots before the first potentially reentrant callback.
+        auto pipe=NativeLayout::takeLog<CCPipe>(expansion,NativeLayout::LogPipe);
+        auto stream=NativeLayout::takeLog<OSObject>(expansion,NativeLayout::LogStream);
         if (pipe) {
             pipe->stopPipe();
             pipe->release();
         }
         if (stream)
             stream->release();
-        pipe = nullptr;
-        stream = nullptr;
-        memcpy(expansion + 0x80, &pipe, sizeof(pipe));
-        memcpy(expansion + 0x78, &stream, sizeof(stream));
+
     }
 }
 
@@ -1763,6 +1917,46 @@ bool AirportItlwm::awdlControlAllowsRole(OSObject *owner,uint64_t epoch,bool ent
         (job->executing||job->publishedUp)&&
         !job->retiring&&!job->quarantined;
     IOLockUnlock(fAwdlControlLock);return allowed;
+}
+bool ItlSharedNativeWindowMatches(uintptr_t owner,uint16_t aw,unsigned channel){
+    auto iface=OSDynamicCast(ItlAwdlInterface,reinterpret_cast<OSObject *>(owner));
+    if(!iface||!ItlAwdl::templateLock())return false;
+    const bool matches=ItlAwdl::nativeWindowMatches(iface->nativeSequence,aw,channel);
+    ItlAwdl::templateUnlock();return matches;
+}
+bool ItlSharedNativeVisitMask(uintptr_t owner,unsigned channel,uint16_t &mask,uint16_t *idle){
+    auto iface=OSDynamicCast(ItlAwdlInterface,reinterpret_cast<OSObject *>(owner));
+    if(!iface||!ItlAwdl::templateLock())return false;
+    mask=ItlAwdl::nativeSharedSlotMask(iface->nativeSequence,channel,idle);
+    ItlAwdl::templateUnlock();return true;
+}
+#ifdef AIRPORT_VTD
+bool ItlSharedNativeUmiStatus(OSObject *object, ItlIwm *hal, uint64_t epoch,
+                              const uint8_t peer[6], bool acknowledged) {
+    auto controller = OSDynamicCast(AirportItlwm, object);
+    if (!controller || !hal || !epoch || !ItlAwdl::nativeUmiUnicast(peer) ||
+        controller->fHalService != hal || !hal->awdlNativeControlReadable(controller->getWorkLoop())) return false;
+    auto interface = OSDynamicCast(ItlAwdlInterface, controller->fAWDLInterface);
+    const auto &session = hal->awdlNativeDiscovery;
+    if (!interface || !session.open || session.closed || !session.sharedBsd ||
+        session.epoch != epoch || session.owner != reinterpret_cast<uintptr_t>(interface) ||
+        !controller->awdlControlAllowsRole(interface, epoch)) return false;
+
+    // 24H32's proximity driver posts the peer MAC followed by one status byte.
+    // Zero is an acknowledged frame; 0xda is its asynchronous transmit failure.
+    uint8_t status[7];
+    memcpy(status, peer, 6);
+    status[6] = acknowledged ? 0 : 0xda;
+    return controller->postMessage(interface, 0x45, status, sizeof(status), true) == kIOReturnSuccess;
+}
+#endif
+bool ItlSharedNativeControlBusy(OSObject *object){
+    auto root=OSDynamicCast(AirportItlwm,object);
+    return !root||root->awdlControlHasJob();
+}
+IOReturn ItlSharedNativeControlSubmit(OSObject *object,uint64_t epoch){
+    auto root=OSDynamicCast(AirportItlwm,object);
+    return root?root->awdlControlSubmitDiagnostic(epoch):kIOReturnNotReady;
 }
 bool AirportItlwm::awdlControlPrepare(uint64_t epoch){
     if(!epoch||!fAwdlControlLock)return false;
@@ -1901,6 +2095,29 @@ struct ItlNativeControlOps {
     Sample sample(Owner *owner);bool pin(Owner *owner);void unpin(Owner *owner);
     bool publish(Owner *owner);bool withdraw(Owner *owner);
 };
+extern "C" void ItlNativeSetUnicastTxActivity(OSObject *,uint64_t)
+    __asm__("__ZN18IO80211PeerManager28setLastUnicastTxLinkActivityEy");
+extern "C" void ItlNativeSetUnicastRxActivity(OSObject *,uint64_t)
+    __asm__("__ZN18IO80211PeerManager28setLastUnicastRxLinkActivityEy");
+#ifdef AIRPORT_VTD
+// 24H32 updateLocalCounters reads this prefix of apple80211_data_path_interface_stats.
+// It consumes deltas synchronously. The manager owns all cumulative counters.
+struct ItlNativeLocalPacketDeltas {
+    uint64_t reserved, unicastOutputPackets, unicastOutputBytes, unicastInputPackets;
+    uint64_t remaining[29];
+};
+static_assert(__builtin_offsetof(ItlNativeLocalPacketDeltas, unicastOutputPackets) == NativeLayout::OutputPackets, "TX packet delta");
+static_assert(__builtin_offsetof(ItlNativeLocalPacketDeltas, unicastInputPackets) == NativeLayout::InputPackets, "RX packet delta");
+static_assert(sizeof(ItlNativeLocalPacketDeltas) == NativeLayout::StatsBytes, "24H32 local statistics prefix");
+extern "C" void ItlNativeUpdateLocalCounters(OSObject *, const ItlNativeLocalPacketDeltas *)
+    __asm__("__ZN18IO80211PeerManager19updateLocalCountersEP36apple80211_data_path_interface_stats");
+extern "C" void ItlNativeMonitorDataMode(OSObject *)
+    __asm__("__ZN22IO80211AWDLPeerManager19monitorAWDLDataModeEv");
+extern "C" bool ItlNativeInDataMode(OSObject *)
+    __asm__("__ZN22IO80211AWDLPeerManager12isInDataModeEv");
+extern "C" void ItlNativeSnapshotPacketPeriod(OSObject *)
+    __asm__("__ZN22IO80211AWDLPeerManager26updatePacketStatsPerPeriodEv");
+#endif
 class ItlNativeControlCallout:public OSObject {
     OSDeclareDefaultStructors(ItlNativeControlCallout)
 public:
@@ -1909,10 +2126,31 @@ public:
     void *controlBsd=nullptr;
     bool completionRequested=false,gateFault=false;unsigned upCalls=0,downCalls=0;
     OSObject *before=nullptr,*during=nullptr,*after=nullptr;
+    uint32_t reportedPeerTx=0,reportedPeerRx=0;
     bool discoveryAttempted=false,discoveryBound=false,discoveryFailed=false;
+#ifdef AIRPORT_VTD
+    bool localCounterLayoutKnown=false;
+    ItlAwdl::NativeTrafficPeriod trafficPeriod;
+    uint64_t nextTrafficPeriodNs=0;
+    uint32_t trafficPeriodChecks=0;
+    void checkTrafficPeriod();
+#endif
+    // The sole BSD dispatcher owns this storage across the unlocked delivery.
+    struct RxDelivery {
+        ItlAwdl::NativeDiscoverySession::Packet packet;
+        uint64_t deliveredAtNs;
+        int result;
+    } rxBatch[ItlAwdl::kRxBaWindowCapacity];
+    void drainDiscoveryRx();
     void discoveryPump();
     void trace(unsigned state,bool retired);
-    bool init() override {return OSObject::init();}
+    bool init() override {
+        if (!OSObject::init()) return false;
+#ifdef AIRPORT_VTD
+        localCounterLayoutKnown = itlNativePeerLayoutKnown();
+#endif
+        return true;
+    }
     bool prepareControlBsd(){
         if(controlBsd)return true;
         if(!interface)return false;
@@ -1976,7 +2214,16 @@ ItlNativeControlOps::Sample ItlNativeControlOps::sample(Owner *owner){
     ITL_CONTROL_SAMPLE(6,owner&&!owner->probeStopDone);
     ITL_CONTROL_SAMPLE(7,owner&&ItlAwdl::gDataPort.owner==owner);
     ITL_CONTROL_SAMPLE(8,!ItlAwdl::gDataPort.releasePending);
-    ITL_CONTROL_SAMPLE(9,hal&&hal->awdlNativeSearchEnabled());
+    bool backendLive=hal&&hal->awdlNativeSearchEnabled();
+#ifdef AIRPORT_VTD
+    if(hal && hal->awdlSharedNative.active && hal->awdlNativeSearch.matches(job->epoch)){
+        // Scans and retunes suspend RF without withdrawing a valid BSD lease.
+        backendLive=hal->awdlSharedNativeCurrent(true) ||
+            (hal->awdlSharedNative.retuning && hal->awdlNativeDiscoveryReady(true));
+        s.publishReady=hal->awdlSharedNativeCurrent();
+    }
+#endif
+    ITL_CONTROL_SAMPLE(9,backendLive);
     bool managerPresent=false,managerClass=false,managerMatches=false;
     if(owner&&hal&&(mask&0x3fe)==0x3fe){
         auto manager=owner->probeCopyPeerManager();
@@ -2029,25 +2276,113 @@ bool ItlNativeControlOps::withdraw(Owner *owner){
     if(ended)job->dropControlBsd();
     return accepted&&linked&&ended;
 }
+#ifdef AIRPORT_VTD
+void ItlNativeControlCallout::checkTrafficPeriod(){
+    if(!localCounterLayoutKnown || !discoveryBound ||
+       !trafficPeriod.needsPoll(reportedPeerTx+reportedPeerRx))return;
+    uint64_t now=0;absolutetime_to_nanoseconds(mach_absolute_time(),&now);
+    if(now<nextTrafficPeriodNs)return;
+    // The native Skywalk AW handler runs on this controller command gate.
+    controller->executeCommand(interface,[](void *target,void *,void *,void *,void *)->IOReturn{
+        auto job=static_cast<ItlNativeControlCallout *>(target);
+        auto iface=job->interface;
+        auto hal=OSDynamicCast(ItlIwm,job->controller->fHalService);
+        if(!hal || job->loop!=iface->getWorkLoop() || !job->loop->inGate() ||
+           job->controller->fAWDLInterface!=iface ||
+           iface->probeStopDone || iface->isInactive())return kIOReturnNotReady;
+        const auto &native=hal->awdlSharedNative;
+        const auto &bsd=hal->awdlNativeDiscovery;
+        if(!native.active || !native.systemManaged || native.retuning || native.stopping ||
+           !bsd.open || bsd.closed || !bsd.sharedBsd || native.epoch!=job->epoch ||
+           bsd.epoch!=job->epoch || bsd.owner!=reinterpret_cast<uintptr_t>(iface))return kIOReturnNotReady;
+        auto manager=iface->probeCopyPeerManager();
+        if(!manager)return kIOReturnNotReady;
+        if(!strcmp(manager->getMetaClass()->getClassName(),"IO80211AWDLPeerManager") &&
+           ItlNativePmVirtualInterface(manager)==iface && ItlAwdl::templateLock()){
+            uint64_t at=0;absolutetime_to_nanoseconds(mach_absolute_time(),&at);
+            const uint32_t packets=job->reportedPeerTx+job->reportedPeerRx;
+            const bool idle=packets==job->trafficPeriod.lastPackets;
+            const auto action=job->trafficPeriod.sample(native.awWindow,iface->nativeSequence,
+                native.radioChannel,packets,at);
+            ItlAwdl::templateUnlock();
+            if(action==ItlAwdl::NativeTrafficPeriod::CheckMode){
+                job->trafficPeriod.finishQuietPeriod(ItlNativeInDataMode(manager));
+            }else if(action!=ItlAwdl::NativeTrafficPeriod::None){
+                if(action==ItlAwdl::NativeTrafficPeriod::Evaluate){
+                    ItlNativeMonitorDataMode(manager);
+                    if(idle)job->trafficPeriod.finishQuietPeriod(ItlNativeInDataMode(manager));
+                    job->controller->setProperty("AWDLNativeTrafficPeriodChecks",++job->trafficPeriodChecks,32);
+                }
+                ItlNativeSnapshotPacketPeriod(manager);
+            }
+        }
+        manager->release();return kIOReturnSuccess;
+    },this);
+    absolutetime_to_nanoseconds(mach_absolute_time(),&now);
+    nextTrafficPeriodNs=now+ItlAwdl::NativeTrafficPeriod::periodNs;
+}
+#endif
 // Native BSD calls and network input run outside HAL/PM gates under the same
 // lifecycle pin as control publication. The worker alone owns firmware and DMA.
 void ItlNativeControlCallout::discoveryPump(){
     if(loop->inGate()){gateFault=true;return;}
-    bool ready=false;ops.withGate([&]{
+    bool pausedForScan=false;bool ready=false;ops.withGate([&]{
         auto hal=OSDynamicCast(ItlIwm,controller->fHalService);
         const uint64_t address=interface->getSelfMacAddr();
         ready=!discoveryFailed&&!interface->isInactive()&&!interface->probeStopDone&&hal&&!memcmp(&address,hal->awdlNativeSearch.local,6)&&controller->fAWDLInterface==interface&&controller->awdlControlPermitsEnable()&&
-            hal->awdlNativeSearch.matches(epoch)&&hal->awdlNativeDiscoveryReady();
+            hal->awdlNativeSearch.matches(epoch);
+#ifdef AIRPORT_VTD
+        // Keep the bound BSD interface while the station scans. No radio I/O in this path.
+        if(ready && hal->awdlSharedNative.retuning && hal->awdlNativeDiscoveryReady(true)){
+            pausedForScan=true;return;
+        }
+        if(ready && hal->awdlSharedNative.active &&
+           (hal->com.sc_flags&(IWM_FLAG_SCANNING|IWM_FLAG_BGSCAN)) && hal->awdlSharedNativeCurrent(true)){
+            pausedForScan=true;return;
+        }
+#endif
+        ready=ready&&hal->awdlNativeDiscoveryReady();
         if(ready){
             bool removeDuplicates=false;
             ready=interface->probeDuplicatePolicy(removeDuplicates);
             if(ready){
+                auto &session=hal->awdlNativeDiscovery;
+                if(discoveryBound && session.open && !session.closed && session.epoch==epoch &&
+                   (session.peerCompleted!=reportedPeerTx || session.peerDelivered!=reportedPeerRx)){
+                    auto manager=interface->probeCopyPeerManager();
+                    if(manager && !strcmp(manager->getMetaClass()->getClassName(),"IO80211AWDLPeerManager") &&
+                       ItlNativePmVirtualInterface(manager)==interface){
+                        // The direct BSD path bypasses native packet accounting.
+#ifdef AIRPORT_VTD
+                        if (session.sharedBsd && localCounterLayoutKnown) {
+                            ItlNativeLocalPacketDeltas counts = {};
+                            counts.unicastOutputPackets = uint32_t(session.peerCompleted - reportedPeerTx);
+                            counts.unicastInputPackets = uint32_t(session.peerDelivered - reportedPeerRx);
+                            ItlNativeUpdateLocalCounters(manager, &counts);
+                        }
+#endif
+                        const uint64_t tick=mach_absolute_time();
+                        if(session.peerCompleted!=reportedPeerTx){
+                            ItlNativeSetUnicastTxActivity(manager,tick);
+                            reportedPeerTx=session.peerCompleted;
+                        }
+                        if(session.peerDelivered!=reportedPeerRx){
+                            ItlNativeSetUnicastRxActivity(manager,tick);
+                            reportedPeerRx=session.peerDelivered;
+                        }
+                    }
+                    if(manager)manager->release();
+                }
                 hal->awdlNativeDiscovery.removeDuplicatesRx=removeDuplicates;
                 interface->setProperty("AWDLDiscoveryRemoveDuplicatesRx",removeDuplicates);
             }
         }
         if(!ready&&hal&&hal->awdlNativeSearch.matches(epoch))hal->awdlNativeDiscoveryStop();
     });
+    if(pausedForScan){
+        if(discoveryBound)drainDiscoveryRx();
+        return;
+    }
     if(discoveryBound&&!ready){
         // Media availability is distinct from IFF_RUNNING. Withdraw immediately,
         // including when peer teardown must retry while retaining DMA ownership.
@@ -2075,9 +2410,10 @@ void ItlNativeControlCallout::discoveryPump(){
         discoveryBound=false;
     }
     if(ready&&!discoveryAttempted){
-        discoveryAttempted=true;
         const auto serial=controller->awdlControlNativeBegin(epoch,true);
-        if(!serial){gateFault=true;return;}
+        // The gate rechecks RF readiness. A refused admission has no native side effects.
+        if(!serial)return;
+        discoveryAttempted=true;
         auto net=interface->probeCopyBoundBSD();ItlNativeBsdOps bsdOps;
         bool ok=net&&!bsdOps.running(net)&&awdlNativeBsdBinding.idle()&&awdlNativeBsdBinding.start(bsdOps,interface,net);
         discoveryBound=awdlNativeBsdBinding.owner==interface;
@@ -2115,65 +2451,148 @@ void ItlNativeControlCallout::discoveryPump(){
         }
     }
     if(!discoveryBound||!ready)return;
-    for(unsigned peerSlot=0;peerSlot<ItlAwdl::NativeDiscoverySession::PeerCapacity;++peerSlot){
+    // Avoid sixteen gate round trips per pump when the peer set is already published.
+    uint32_t pendingPeers=0;
+    static_assert(ItlAwdl::NativeDiscoverySession::PeerCapacity<=32,"peer work bitmap");
+    ops.withGate([&]{
+        auto hal=OSDynamicCast(ItlIwm,controller->fHalService);
+        if(!hal)return;
+        const auto &d=hal->awdlNativeDiscovery;
+        if(!d.open || d.closed || d.epoch!=epoch)return;
+        for(unsigned i=0;i<ItlAwdl::NativeDiscoverySession::PeerCapacity;++i){
+            const auto &peer=d.peers[i];
+            if((peer.prepared && !peer.published && !peer.publishRetryNs) || (d.sharedBsd && peer.retiring))pendingPeers|=1u<<i;
+        }
+    });
+    for(unsigned peerSlot=0;pendingPeers;++peerSlot){
+    const uint32_t bit=1u<<peerSlot;
+    if(!(pendingPeers&bit))continue;
+    pendingPeers&=~bit;
     auto &registration=awdlDiscoveryPeers[peerSlot];
-    ItlAwdl::NativePeerKey peerKey;bool publishPeer=false;
+    ItlAwdl::NativePeerKey peerKey;bool publishPeer=false,retirePeer=false,rolledBackPeer=false;
     ops.withGate([&]{auto hal=OSDynamicCast(ItlIwm,controller->fHalService);if(!hal)return;
         auto &d=hal->awdlNativeDiscovery;
-        publishPeer=hal->awdlNativeDiscoveryReady()&&d.open&&!d.closed&&d.epoch==epoch&&d.peers[peerSlot].prepared&&!d.peers[peerSlot].published;
-        if(publishPeer)peerKey=d.peers[peerSlot].key;
+        publishPeer=hal->awdlNativeDiscoveryReady()&&d.open&&!d.closed&&d.epoch==epoch&&d.peers[peerSlot].prepared&&!d.peers[peerSlot].published&&!d.peers[peerSlot].publishRetryNs;
+        retirePeer=d.sharedBsd&&d.open&&!d.closed&&d.epoch==epoch&&d.peers[peerSlot].retiring;
+        rolledBackPeer=retirePeer&&d.peers[peerSlot].publishRetryNs;
+        if(publishPeer||retirePeer)peerKey=d.peers[peerSlot].key;
     });
+    if(retirePeer){
+        const auto serial=controller->awdlControlNativeBegin(epoch,true);
+        if(!serial)return;
+        ItlNativePeerOps peerOps;
+        const bool withdrawn=(rolledBackPeer && registration.idle()) ||
+            (registration.owner==interface && registration.key.generation==peerKey.generation &&
+             !memcmp(registration.key.mac,peerKey.mac,6) && registration.stop(peerOps));
+        interface->setProperty("AWDLDiscoveryPeerWithdrawalResult",uint32_t(registration.absentResult),32);
+        if(withdrawn)interface->setProperty("AWDLDiscoveryLastWithdrawnPeer",peerKey.mac,6);
+        if(withdrawn)ops.withGate([&]{
+            auto hal=OSDynamicCast(ItlIwm,controller->fHalService);
+            if(!hal||hal->awdlNativeDiscovery.epoch!=epoch)return;
+            hal->awdlSharedNative.forgetPeerFlows(peerKey.mac);
+            hal->awdlNativeDiscovery.completeSharedPeerRetirement(peerSlot);
+            hal->awdlSharedNative.lastTcpFlow[peerSlot]=0;
+            hal->awdlSharedNativeLearnPeers();
+            hal->awdlNativeDiscoveryPublish();
+        });
+        if(!controller->awdlControlNativeEnd(epoch,serial)){gateFault=true;return;}
+        continue;
+    }
     if(publishPeer){
         const auto serial=controller->awdlControlNativeBegin(epoch,true);
-        if(!serial){gateFault=true;return;}
+        if(!serial)return;
         ItlNativePeerOps peerOps;
-        bool ok=registration.idle()&&registration.start(peerOps,interface,awdlNativeBsdBinding.interface,peerKey);
+        const bool startedHere=registration.idle();
+        bool ok=startedHere&&registration.start(peerOps,interface,awdlNativeBsdBinding.interface,peerKey);
         interface->setProperty("AWDLDiscoveryPeerPresentResult",uint32_t(registration.presentResult),32);
         ops.withGate([&]{auto hal=OSDynamicCast(ItlIwm,controller->fHalService);
-            ok=ok&&!interface->isInactive()&&!interface->probeStopDone&&controller->awdlControlPermitsEnable()&&hal&&hal->awdlNativeDiscoveryReady()&&hal->awdlNativeDiscovery.open&&!hal->awdlNativeDiscovery.closed&&
-                hal->awdlNativeDiscovery.epoch==epoch&&hal->awdlNativeDiscovery.peers[peerSlot].prepared&&
-                hal->awdlNativeDiscovery.peers[peerSlot].key.generation==peerKey.generation&&hal->awdlNativeDiscovery.peers[peerSlot].key.epoch==peerKey.epoch&&
-                !memcmp(hal->awdlNativeDiscovery.peers[peerSlot].key.mac,peerKey.mac,6);
-            if(ok){hal->awdlNativeDiscovery.peers[peerSlot].published=true;hal->awdlNativeDiscovery.updatePeers();}
+            // The native peer start ran outside the gate. Commit metadata to a
+            // still-valid BSD session even if scan/retune currently pauses RF.
+            ok=ok&&!interface->isInactive()&&!interface->probeStopDone&&controller->awdlControlPermitsEnable()&&hal&&hal->awdlNativeDiscoveryReady(true)&&
+                hal->awdlNativeDiscovery.publicationMatches(peerSlot,epoch,peerKey);
+            if(ok){hal->awdlNativeDiscovery.peers[peerSlot].published=true;hal->awdlNativeDiscovery.updatePeers();hal->awdlNativeDiscoveryPublish();}
         });
+        bool retryPeer=false;
         if(!ok){
-            if(registration.owner==interface)registration.stop(peerOps);
-            discoveryFailed=true;
-            ops.withGate([&]{auto hal=OSDynamicCast(ItlIwm,controller->fHalService);if(hal){
-                ++hal->awdlNativeDiscovery.peerFailures;hal->awdlNativeDiscoveryStop();hal->awdlNativeSearch.fail(epoch,EIO);}});
+            if(startedHere && registration.owner==interface && registration.key.generation==peerKey.generation &&
+               !memcmp(registration.key.mac,peerKey.mac,6))registration.stop(peerOps);
+            ops.withGate([&]{
+                auto hal=OSDynamicCast(ItlIwm,controller->fHalService);
+                if(!hal || !hal->awdlNativeSearch.matches(epoch))return;
+                auto &d=hal->awdlNativeDiscovery;
+                uint64_t now=0;absolutetime_to_nanoseconds(mach_absolute_time(),&now);
+                if(registration.idle() && hal->awdlNativeDiscoveryReady(true) &&
+                   d.retryPeerPublication(peerSlot,epoch,peerKey,now)){retryPeer=true;return;}
+                discoveryFailed=true;
+                ++d.peerFailures;hal->awdlNativeDiscoveryStop();hal->awdlNativeSearch.fail(epoch,EIO);
+            });
         }
         if(!controller->awdlControlNativeEnd(epoch,serial)){gateFault=true;return;}
         interface->setProperty("AWDLDiscoveryPeerReady",ok);
-        if(!ok)return;
+        if(!ok && !retryPeer)return;
     }
     }
-    bool deliveredBatch=false;
-    for(unsigned i=0;i<16;++i){
-        ItlAwdl::NativeDiscoverySession::Packet packet;bool have=false;
+    drainDiscoveryRx();
+}
+void ItlNativeControlCallout::drainDiscoveryRx(){
+    // Drain a full ring before sleeping, rechecking ownership between unlocked BSD batches.
+    constexpr unsigned batchSize=ItlAwdl::kRxBaWindowCapacity;
+    for(unsigned batch=0;batch*batchSize<ItlAwdl::NativeDiscoverySession::RxCapacity;++batch){
+        unsigned count=0;
         ops.withGate([&]{
             auto hal=OSDynamicCast(ItlIwm,controller->fHalService);
-            if(hal&&hal->awdlNativeDiscoveryReady()&&hal->awdlProbeCounters)
-                {uint64_t tick=mach_absolute_time(),now=0;absolutetime_to_nanoseconds(tick,&now);
-                 ItlAwdl::DataContext model;hal->awdlProbeCounters->dataModelView(model);
-                 have=hal->awdlNativeDiscovery.takeRx(now,model.modelEpoch,packet);}
-        });
-        if(!have)break;
-        // The claim above and this delivery finish before this dispatcher can
-        // withdraw BSD or unpin the owner; no raw RX mbuf crosses the gate.
-        const int result=awdlBSDDataInput(interface,packet.bytes,packet.length);
-        ops.withGate([&]{
-            auto hal=OSDynamicCast(ItlIwm,controller->fHalService);if(!hal)return;
-            if(result)++hal->awdlNativeDiscovery.inputErrors;else{
-                ++hal->awdlNativeDiscovery.delivered;
-                if(!(packet.bytes[0]&1))++hal->awdlNativeDiscovery.peerDelivered;
+            if(!hal || !hal->awdlNativeDiscoveryReady(true))return;
+            auto &d=hal->awdlNativeDiscovery;
+            if(!d.open || d.closed || d.epoch!=epoch)return;
+#ifdef AIRPORT_VTD
+            if(d.sharedBsd){
+                uint64_t tick=0;absolutetime_to_nanoseconds(mach_absolute_time(),&tick);
+                hal->awdlSharedNativeExpireRxBa(tick);
             }
-            deliveredBatch=true;
+#endif
+            if(!d.rxCount)return;
+            ItlAwdl::DataContext model;
+            hal->awdlNativeDiscoveryModel(model);
+            if(!model.modelEpoch || model.modelGeneration!=d.generation)return;
+            uint64_t now=0;absolutetime_to_nanoseconds(mach_absolute_time(),&now);
+            const unsigned budget=d.sharedBsd?ItlAwdl::kRxBaWindowCapacity:d.rxLimit();
+            static_assert(ItlAwdl::NativeDiscoverySession::LegacyRxCapacity<=ItlAwdl::kRxBaWindowCapacity,"BSD delivery capacity");
+            while(count<budget && d.takeRx(now,model.modelEpoch,rxBatch[count].packet))++count;
+            if(batch && count)++d.rxFollowupBatches;
         });
+        if(!count)return;
+        ItlBsdInputStats stats;
+        for(unsigned i=0;i<count;++i){
+            auto &entry=rxBatch[i];
+            entry.result=awdlDeliverBsdPacket(interface,entry.packet.bytes,entry.packet.length,stats);
+#ifdef AIRPORT_VTD
+            absolutetime_to_nanoseconds(mach_absolute_time(),&entry.deliveredAtNs);
+#endif
+        }
+        stats.publish(interface);
+        ops.withGate([&]{
+            auto hal=OSDynamicCast(ItlIwm,controller->fHalService);
+            if(!hal || hal->awdlNativeDiscovery.epoch!=epoch)return;
+            auto &d=hal->awdlNativeDiscovery;
+            for(unsigned i=0;i<count;++i){
+                const auto &entry=rxBatch[i];
+                const auto &packet=entry.packet;
+#ifdef AIRPORT_VTD
+                auto &native=hal->awdlSharedNative;
+                if(native.active && native.epoch==epoch && native.modelEpoch==packet.model && packet.length>=74 &&
+                   ItlAwdl::dataBe16(packet.bytes+12)==0x86dd && packet.bytes[20]==6)
+                    native.rxTcpTrace.appendTcp(packet.bytes+14,packet.length-14,{},entry.deliveredAtNs,entry.result?6:5,d.mifService.currentCompanionPort());
+#endif
+                if(entry.result)++d.inputErrors;
+                else {++d.delivered;if(!(packet.bytes[0]&1))++d.peerDelivered;}
+            }
+#ifdef AIRPORT_VTD
+            if(hal->awdlSharedNative.active && hal->awdlSharedNative.systemManaged)return;
+#endif
+            if(hal->awdlNativeSearch.matches(epoch))hal->awdlNativeDiscoveryPublish();
+        });
+        if(count<batchSize)return;
     }
-    if(deliveredBatch)ops.withGate([&]{
-        auto hal=OSDynamicCast(ItlIwm,controller->fHalService);
-        if(hal&&hal->awdlNativeSearch.matches(epoch))hal->awdlNativeDiscoveryPublish();
-    });
 }
 void ItlNativeControlCallout::run(void *argument,void *){
     auto job=static_cast<ItlNativeControlCallout*>(argument);
@@ -2182,6 +2601,9 @@ void ItlNativeControlCallout::run(void *argument,void *){
         job->discoveryPump();
         job->adapter.pump(job->ops);
         job->discoveryPump();
+#ifdef AIRPORT_VTD
+        job->checkTrafficPeriod();
+#endif
         bool failed=false;job->ops.withGate([&]{failed=job->adapter.quarantined(job->ops);});
         if(job->completionRequested||failed||job->gateFault){
             job->ops.withGate([&]{
@@ -2202,7 +2624,7 @@ void ItlNativeControlCallout::run(void *argument,void *){
             // its own controller/gate/loop references until this final release.
             job->release();return;
         }
-        // RX has four copied slots; promptly drain bursts without publishing per packet.
+        // Yield between bounded BSD drain batches.
         // The retained job is still the sole BSD publisher/deliverer/withdrawer.
         IOSleep(job->discoveryBound ? 1 : 25);
     }
@@ -2632,6 +3054,7 @@ createVirtualInterface(ether_addr *ether, UInt role)
     setProperty("VifCreateRole", (unsigned long long)role, 32);
     // Use the role constant from this target's ABI; do not accept other roles.
     if (role == APPLE80211_VIF_AWDL) {
+        if (!ether || !verifyNativeLayout("AWDLAbiFactory") || !itlNativePeerLayoutKnown()) return nullptr;
         // Probe39: the family dispatches VIRTUAL_IF_CREATE to the infra interface,
         // whose handler calls IO80211Controller::attachVirtualInterface(), which
         // calls this factory. Allocate and initialize here; attaching, starting,
@@ -2646,12 +3069,7 @@ createVirtualInterface(ether_addr *ether, UInt role)
             setProperty("VifCreateResult", "factory-init-failed");
             return nullptr;
         }
-        ItlAwdl::gEngine.availabilityWindowEvent =
-            [](void *context, bool start, uint32_t firmwareStartGp2, uint16_t awNumber) {
-                static_cast<ItlAwdlInterface *>(context)->postAvailabilityWindowEvent(
-                    start, firmwareStartGp2, awNumber);
-            };
-        ItlAwdl::gEngine.availabilityWindowContext = inf;
+        inf->probeFactoryCreated=true;
         setProperty("VifCreateResult", "factory-created-v43");
         return inf;
     }
@@ -2671,6 +3089,8 @@ bool AirportItlwm::start(IOService *provider)
     if (version_major != 24 || version_minor < 2)
         return false;
 #endif
+    setProperty("AWDLNativeLayoutVerified",ItlAbi::available());
+    const bool verifiedAbi=verifyNativeLayout();
     setProperty("AWDLRuntimeServiceSchema",1,32);
     setProperty("AWDLRuntimeArmSchema",1,32);
     setProperty("AWDLSingleDataProbeSchema",1,32);
@@ -2870,11 +3290,10 @@ bool AirportItlwm::start(IOService *provider)
     if (fNetIf->getInterfaceRole() == 1)
         fNetIf->deferBSDAttach(true);
     // Compare relocated targets without calling them or exporting addresses.
-    extern const uintptr_t nativeSkywalkVtable[] __asm__("__ZTV23IO80211SkywalkInterface");
-    extern const uintptr_t nativeVirtualVtable[] __asm__("__ZTV23IO80211VirtualInterface");
     const uintptr_t *actualVtable = *reinterpret_cast<const uintptr_t *const *>(fNetIf);
-    const bool peerMatchesSkywalk = actualVtable[0xb00 / sizeof(uintptr_t)] == nativeSkywalkVtable[2 + 0xb00 / sizeof(uintptr_t)];
-    const bool peerMatchesVirtual = actualVtable[0xb00 / sizeof(uintptr_t)] == nativeVirtualVtable[2 + 0xb00 / sizeof(uintptr_t)];
+    constexpr size_t slot=NativeLayout::CreatePeer;
+    const bool peerMatchesSkywalk = verifiedAbi && actualVtable[slot]==nativeSkywalkVtable[NativeLayout::PrefixWords+slot];
+    const bool peerMatchesVirtual = verifiedAbi && actualVtable[slot]==nativeVirtualVtable[NativeLayout::PrefixWords+slot];
     setProperty("AbiPeerMatchesSkywalk", peerMatchesSkywalk);
     setProperty("AbiPeerMatchesVirtual", peerMatchesVirtual);
     if (pciNub) {
@@ -2916,6 +3335,7 @@ bool AirportItlwm::start(IOService *provider)
     registerService();
     ItlStage("8-controller-registered");
     // Retain the successfully initialized AWDL interface for native BSD matching.
+    // Keep the on-demand path reachable while the build is unpublished.
     ItlStage("9-reached-awdl");
     // Probe42 retains probe41's boot-creation policy as an explicit experiment.
     // This timing is not established as a requirement by the legacy reference.
@@ -2932,6 +3352,10 @@ bool AirportItlwm::start(IOService *provider)
             setProperty("AWDLVifInit", "boot-create-disabled-v43");
             return true;
         }
+    }
+    if (!verifyNativeLayout("AWDLAbiBootCreate")) {
+        setProperty("AWDLVifInit","native-layout-not-verified");
+        return true;
     }
     IOEthernetAddress primary;
     if (getHardwareAddress(&primary) != kIOReturnSuccess) {
@@ -3033,12 +3457,7 @@ bool AirportItlwm::start(IOService *provider)
                     probe->stopProbe(this);
                     setProperty("AWDLProbeStopReturned", true);
                     peerCleared = !probe->probeHasPeerManager();
-                    const uint8_t *controllerExpansion = nullptr;
-                    void *nativeAwdl = nullptr;
-                    memcpy(&controllerExpansion, reinterpret_cast<const uint8_t *>(this) + 0x120, sizeof(controllerExpansion));
-                    if (controllerExpansion)
-                        memcpy(&nativeAwdl, controllerExpansion + 0x188, sizeof(nativeAwdl));
-                    nativeAwdlCleared = controllerExpansion && !nativeAwdl;
+                    nativeAwdlCleared=NativeLayout::controllerCleared(this);
                     setProperty("AWDLProbePeerManagerCleared", peerCleared);
                     setProperty("AWDLProbeNativeAwdlCleared", nativeAwdlCleared);
                     setProperty("AWDLProbeProtocolCalls", (unsigned long long)probe->probeProtocolCalls, 32);
@@ -3098,6 +3517,21 @@ static bool awdlOwnsProbeIPv6(const uint8_t source[16]) {
 // Versioned, administrator-only experimental control. No raw firmware commands.
 IOReturn AirportItlwm::setProperties(OSObject *properties) {
     auto root=OSDynamicCast(OSDictionary,properties);
+#ifdef AIRPORT_VTD
+    if(root && root->getObject("AWDLListenerContextTrial")) {
+        if(IOUserClient::clientHasPrivilege(current_task(),kIOClientPrivilegeAdministrator)!=kIOReturnSuccess)return kIOReturnNotPrivileged;
+        auto version=OSDynamicCast(OSNumber,root->getObject("AWDLListenerContextTrial"));
+        if(root->getCount()!=1 || !version || (version->unsigned64BitValue()<1 || version->unsigned64BitValue()>18))return kIOReturnBadArgument;
+        if(isInactive() || !_fCommandGate)return kIOReturnNotReady;
+        const unsigned action=version->unsigned32BitValue();
+        return _fCommandGate->runAction([](OSObject *object,void *arg,void*,void*,void*)->IOReturn{
+            auto self=static_cast<AirportItlwm*>(object);
+            if(self->isInactive())return kIOReturnNotReady;
+            auto hal=OSDynamicCast(ItlIwm,self->fHalService);
+            return hal?hal->awdlListenerContextRequest(*static_cast<const unsigned*>(arg)):kIOReturnNotReady;
+        },const_cast<unsigned*>(&action));
+    }
+#endif
     auto ibssProbe=root?root->getObject("AWDLIbssDataProbe"):nullptr;
     auto listenerProbe=root?root->getObject("AWDLListenerProbe"):nullptr;
     auto ibssReceive=root?root->getObject("AWDLIbssReceiveProbe"):nullptr;
@@ -3894,20 +4328,28 @@ getCARD_CAPABILITIES(OSObject *object,
     cd->capabilities[0] = (caps & IEEE80211_C_RSN) ?
         (1 << APPLE80211_CAP_AES_CCM) | (1 << APPLE80211_CAP_TKIP) : 0;
     cd->capabilities[1] &= ~(1 << (APPLE80211_CAP_WPA1 - 8));
+    const auto modes=fHalService->get80211Controller()->ic_modecaps;
+    // Sequoia checks capability 29 before requesting the 5 GHz social-channel table.
+    if ((modes & (1 << IEEE80211_MODE_11A)) && (modes & ((1 << IEEE80211_MODE_11B) | (1 << IEEE80211_MODE_11G))))
+        cd->capabilities[3] |= 0x20;
     cd->capabilities[5] = 0x40; // Scan completion events.
     // Sequoia 15.8.1 wifip2pd: the AWDL creation caller passes role 6 and
     // capability index 0x20 to the gate before command 94. Advertise only
     // this entry point in the explicitly enabled probe. Protocol methods and
     // data-path enable continue to return unsupported until implemented.
     int awdlProbeFlag = 0;
-    const bool awdlCreationGate = PE_parse_boot_argn(
+    const bool awdlCreationGate = NativeLayout::canAdvertise(
+        probeNativeLayout(this,"AWDLAbiCapability")) && PE_parse_boot_argn(
         "-itlwm_awdl_probe", &awdlProbeFlag, sizeof(awdlProbeFlag));
     if (awdlCreationGate)
-        cd->capabilities[0x20 / 8] |= 1u << (0x20 % 8);
+        cd->capabilities[NativeLayout::Capability / 8] |= 1u << (NativeLayout::Capability % 8);
     setProperty("AWDLTraceCreationCapabilityEnabled", awdlCreationGate);
     cd->capabilities[2] = (1 << (APPLE80211_CAP_WME - 16)) |
         (1 << (APPLE80211_CAP_SHORT_GI_40MHZ - 16)) |
         (1 << (APPLE80211_CAP_SHORT_GI_20MHZ - 16));
+    // Route SSID-list probes through the WCL scan manager only on the
+    // verified request layout. Legacy SCAN_REQ_MULTIPLE is unavailable here.
+    if (ItlAbi::available()) cd->capabilities[9] |= 0x02;
     // Tahoe WCLDeviceConfiguration::isHeSupported reads byte 17, bit 7.
     // WCL uses this capability together with the BSS HE IE for PHY reporting.
     if (caps & IEEE80211_C_HE)

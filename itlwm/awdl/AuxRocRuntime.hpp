@@ -36,13 +36,21 @@ IOReturn ItlIwm::setAwdlMasterChannel(uint32_t channel) {
             return request->owner->setAwdlMasterChannel(request->channel);
         }, &request);
     }
-    if (channel != 6 && channel != 44 && channel != 149)
-        return kIOReturnBadArgument;
+#ifdef AIRPORT_VTD
+    if(awdlSharedNative.active && awdlSharedNative.systemManaged){
+        if(!awdlSharedNativeCurrent(true))return kIOReturnNotReady;
+        if(!ItlAwdl::nativeOperatingClass(channel))return kIOReturnBadArgument;
+        if(channel!=awdlSharedNative.radioChannel && !(awdlNvmActive.has(channel) && awdlMccActive.has(channel)))return kIOReturnUnsupported;
+        awdlSharedNative.configuredMaster=uint8_t(channel);
+        return kIOReturnSuccess;
+    }
+#endif
     if(awdlNativeSearchReserved()){
         uint32_t actual=0;
         if(!awdlNativeSearchMasterChannel(actual))return kIOReturnNotReady;
         return channel==actual?kIOReturnSuccess:kIOReturnUnsupported;
     }
+    if (channel != 6 && channel != 44 && channel != 149) return kIOReturnBadArgument;
     const uint64_t now = itlAwdlRocNowNs();
     if (!awdlProbeEnabled || !ItlAwdl::gEngine.modeEnabled || !ItlAwdl::gEngine.running ||
         !ItlAwdl::gEngine.deadlineNs || now >= uint64_t(ItlAwdl::gEngine.deadlineNs) ||
@@ -201,14 +209,14 @@ void ItlIwm::awdlRocWindowReady() {
         awdlAuxTxStart();
         if(ItlAwdl::gEngine.availabilityWindowEvent&&(!awdlTemplateTxEnabled||radio.startAligned)){
             uint16_t aw=awdlTemplateTxEnabled?radio.targetAw:uint16_t(awdlRocSession.startGp2/16384u);
-            ItlAwdl::gEngine.availabilityWindowEvent(ItlAwdl::gEngine.availabilityWindowContext,true,awdlRocSession.startGp2,aw);
+            ItlAwdl::gEngine.availabilityWindowEvent(ItlAwdl::gEngine.availabilityWindowContext,true,awdlRocSession.startGp2,aw,awdlRocChannel,false);
         }
     }
     if(awdlRocSession.phase==P::Draining&&radio.windowDelivered&&!radio.endDelivered){
         radio.endDelivered=true;
         if(ItlAwdl::gEngine.availabilityWindowEvent&&(!awdlTemplateTxEnabled||radio.startAligned)){
             uint16_t aw=awdlTemplateTxEnabled?radio.targetAw:uint16_t(awdlRocSession.startGp2/16384u);
-            ItlAwdl::gEngine.availabilityWindowEvent(ItlAwdl::gEngine.availabilityWindowContext,false,awdlRocSession.endGp2,aw);
+            ItlAwdl::gEngine.availabilityWindowEvent(ItlAwdl::gEngine.availabilityWindowContext,false,awdlRocSession.endGp2,aw,0,false);
         }
     }
 }

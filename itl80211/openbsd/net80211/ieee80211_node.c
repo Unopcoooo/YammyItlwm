@@ -1421,6 +1421,14 @@ ieee80211_end_scan(struct _ifnet *ifp)
     
     if (ic->ic_opmode == IEEE80211_M_STA)
         ieee80211_clean_inactive_nodes(ic, IEEE80211_INACT_SCAN);
+
+    // A cache scan must release its flags even if no AP survived cleanup.
+    if ((ic->ic_flags & (IEEE80211_F_BGSCAN | IEEE80211_F_DISABLE_BG_AUTO_CONNECT)) ==
+        (IEEE80211_F_BGSCAN | IEEE80211_F_DISABLE_BG_AUTO_CONNECT)) {
+        ic->ic_flags &= ~(IEEE80211_F_BGSCAN | IEEE80211_F_DISABLE_BG_AUTO_CONNECT);
+        if (bgscan)
+            return;
+    }
     
     ni = RB_MIN(ieee80211_tree, &ic->ic_tree);
     
@@ -1456,6 +1464,8 @@ ieee80211_end_scan(struct _ifnet *ifp)
     if (ni == NULL) {
         DPRINTF(("no scan candidate\n"));
     notfound:
+        if (bgscan)
+            ic->ic_flags &= ~IEEE80211_F_BGSCAN;
         
 #ifndef IEEE80211_STA_ONLY
         if (ic->ic_opmode == IEEE80211_M_IBSS &&
@@ -1490,12 +1500,6 @@ ieee80211_end_scan(struct _ifnet *ifp)
     selbs = ieee80211_node_choose_bss(ic, bgscan, &curbs);
     if (bgscan) {
         struct ieee80211_node_switch_bss_arg *arg;
-        
-        ic->ic_flags &= ~IEEE80211_F_DISABLE_BG_AUTO_CONNECT;
-        if (!roamscan) {
-            ic->ic_flags &= ~IEEE80211_F_BGSCAN;
-            return;
-        }
         
         /* AP disappeared? Should not happen. */
         if (selbs == NULL || curbs == NULL) {

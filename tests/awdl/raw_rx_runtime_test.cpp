@@ -12,8 +12,9 @@
 #include <memory>
 #include <vector>
 namespace ItlAwdl {EngineState gEngine={};TemplateRadioState gTemplateRadio={};}
+constexpr unsigned IWM_RX_MPDU_PHY_AMPDU=1u<<5;
 struct iwm_rx_mpdu_desc {
- uint8_t head[12];uint16_t status;uint8_t middle[10];
+ uint8_t head[5],phy_info[2],rest[5];uint16_t status;uint8_t middle[10];
  struct {uint32_t filter_match,rate_n_flags;uint16_t reserved;uint8_t channel,mac_context;uint32_t gp2_on_air_rise;uint64_t tsf;} v1;
 };
 struct iwm_rx_mpdu_res_start {uint8_t bytes[4];};
@@ -70,7 +71,8 @@ int main(){
  h->awdlRawRxWire(RawIngress,wire,sizeof(wire),true);assert(h->counters.rows.size()==count+1);
  h->awdlRawRxEnabled=false;h->ibssActive=true;wire[29]=1;
  h->awdlRawRxWire(RawIngress,wire,sizeof(wire),true);assert(h->ibssTapCalls==1&&h->counters.rows.size()==count+1);
- auto ht=decodeRawRx(wire,sizeof(wire),true);assert(ht.rateValid&&ht.rateFlags==256);
+ wire[5]=IWM_RX_MPDU_PHY_AMPDU;
+ auto ht=decodeRawRx(wire,sizeof(wire),true);assert(ht.rateValid&&ht.rateFlags==256&&ht.ampdu);
  // Exercise the actual raw callback and the session counter across every drop stage.
  auto &s=h->awdlNativeDiscovery;uint8_t local[]={2,3,4,5,6,7};
  assert(s.begin(1,2,7,local,now,now+1000000000));s.open=true;

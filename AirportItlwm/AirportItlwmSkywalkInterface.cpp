@@ -28,6 +28,30 @@ IOReturn AirportItlwmSkywalkInterface::getSIB_COEX_STATUS(apple80211_sib_coex_st
     return kIOReturnSuccess;
 }
 
+IOReturn AirportItlwmSkywalkInterface::getHT_CAPABILITY(apple80211_ht_capability *data)
+{
+    if (!data) return kIOReturnBadArgument;
+    auto ic = fHalService ? fHalService->get80211Controller() : nullptr;
+    if (!ic || !(ic->ic_modecaps & (1 << IEEE80211_MODE_11N))) return kIOReturnUnsupported;
+    static_assert(sizeof(*data) >= 4 + sizeof(ieee80211_ie_htcap), "native capability IE layout");
+    bzero(data, sizeof(*data));
+    data->version = APPLE80211_VERSION;
+    ieee80211_add_htcaps(reinterpret_cast<uint8_t *>(data) + sizeof(data->version), ic);
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportItlwmSkywalkInterface::getVHT_CAPABILITY(apple80211_vht_capability *data)
+{
+    if (!data) return kIOReturnBadArgument;
+    auto ic = fHalService ? fHalService->get80211Controller() : nullptr;
+    if (!ic || !(ic->ic_modecaps & (1 << IEEE80211_MODE_11AC))) return kIOReturnUnsupported;
+    static_assert(sizeof(*data) >= 4 + sizeof(ieee80211_ie_vhtcap), "native capability IE layout");
+    bzero(data, sizeof(*data));
+    data->version = APPLE80211_VERSION;
+    ieee80211_add_vhtcaps(reinterpret_cast<uint8_t *>(data) + sizeof(data->version), ic);
+    return kIOReturnSuccess;
+}
+
 // Ordinary infrastructure channel changes are not AWDL master-channel requests.
 // This adapter has no implementation for the former.
 IOReturn AirportItlwmSkywalkInterface::setCHANNEL(apple80211_channel_data *)
@@ -381,6 +405,7 @@ setVIRTUAL_IF_CREATE(struct apple80211_virt_if_create_data *data)
 {
     if (!instance || !data)
         return kIOReturnBadArgument;
+    if (!instance->verifyNativeLayout("AWDLAbiCreate")) return kIOReturnUnsupported;
     static volatile SInt32 calls = 0;
     const uint32_t count = static_cast<uint32_t>(OSIncrementAtomic(&calls)) + 1;
     instance->setProperty("VifCreateCalls", static_cast<unsigned long long>(count), 32);

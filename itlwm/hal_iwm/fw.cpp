@@ -1120,6 +1120,10 @@ iwm_run_init_mvm_ucode(struct iwm_softc *sc, int justnvm)
         return EPERM;
     }
     
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    const int initGeneration = sc->sc_generation;
+    const bool macSwitch = !justnvm && sc->sc_ic.ic_wcl_mac_reconfig;
+#endif
     sc->sc_init_complete = 0;
     err = iwm_load_ucode_wait_alive(sc, IWM_UCODE_TYPE_INIT);
     if (err) {
@@ -1177,6 +1181,38 @@ iwm_run_init_mvm_ucode(struct iwm_softc *sc, int justnvm)
 //        if (err)
 //            break;
 //    }
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    if (macSwitch) {
+        // INIT_COMPLETE may precede this waiter. Only a final notification
+        // completes INIT. Calibration fragments and spurious wakes cannot.
+        struct Wait { ItlIwm *hal; iwm_softc *sc; int generation; int result; };
+        Wait w{this, sc, initGeneration, ENXIO};
+        const auto rc = getMainCommandGate()->runAction(
+            [](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
+                auto &w = *static_cast<Wait *>(arg);
+                auto sc = w.sc;
+                uint64_t deadline;
+                clock_interval_to_deadline(2, kSecondScale, &deadline);
+                w.hal->awdlIbssLifecycleSource(ItlIbss::LifeCode::MacInitWait, sc->sc_init_complete);
+                int wake = THREAD_AWAKENED;
+                for (;;) {
+                    if (sc->sc_generation != w.generation || w.hal->dmaDetaching ||
+                        !sc->sc_ic.ic_wcl_mac_reconfig || !(sc->sc_ic.ic_if.if_flags & IFF_UP) ||
+                        (sc->sc_flags & (IWM_FLAG_RFKILL | IWM_FLAG_SHUTDOWN | IWM_FLAG_HW_ERR))) break;
+                    if (sc->sc_init_complete & IWM_INIT_SW_ABORT) { w.result = EIO; break; }
+                    if (sc->sc_init_complete & IWM_INIT_COMPLETE) { w.result = 0; break; }
+                    if (wake != THREAD_AWAKENED) {
+                        w.result = wake == THREAD_TIMED_OUT ? EWOULDBLOCK : EINTR;
+                        break;
+                    }
+                    wake = w.hal->getMainCommandGate()->commandSleep(&sc->sc_init_complete, deadline, THREAD_UNINT);
+                }
+                w.hal->awdlIbssLifecycleSource(ItlIbss::LifeCode::MacInitDone, uint32_t(w.result));
+                return kIOReturnSuccess;
+            }, &w);
+        return rc == kIOReturnSuccess ? w.result : ENXIO;
+    }
+#endif
     err = tsleep_nsec(&sc->sc_init_complete, 0, "iwminit", SEC_TO_NSEC(2));
     
     return err;

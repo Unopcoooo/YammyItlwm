@@ -17,12 +17,14 @@
 #include "IbssExperiment.hpp"
 #include "IbssExperimentSerialize.hpp"
 #include "IbssCausalEvidence.hpp"
+#include "CoexistenceObservation.hpp"
 // Independent property lifetime: no pointer back to HAL or controller.
 // RX increments lock-free counters; allocation occurs only during a query.
 class ItlAwdlProbeCounters : public OSObject {
     OSDeclareDefaultStructors(ItlAwdlProbeCounters)
 public:
     ItlIbss::ExperimentObservation ibss;
+    ItlP2p::CoexistenceSnapshot coexistence;
     uint32_t batch[8]={}; // version, run, mode, phase, abort, archived, faults, max runs
     void setBatch(unsigned i,uint32_t value) { if(i<8)__atomic_store_n(&batch[i],value,__ATOMIC_SEQ_CST); }
 
@@ -476,6 +478,17 @@ public:
         for(unsigned i=0;i<8 && ok;++i) {
             auto n=OSNumber::withNumber(__atomic_load_n(&batch[i],__ATOMIC_SEQ_CST),32);
             ok=n && dict->setObject(batchNames[i],n); if(n)n->release();
+        }
+        ItlP2p::CoexistenceSnapshot::Row observation;
+        if(ok && coexistence.read(observation)) {
+            auto d=OSDictionary::withCapacity(ItlP2p::CoexistenceSnapshot::Count);
+            ok=d && dict->setObject("CoexistenceResources",d);
+            for(unsigned i=0;ok && i<ItlP2p::CoexistenceSnapshot::Count;++i) {
+                auto n=OSNumber::withNumber(observation.v[i],32);
+                ok=n && d->setObject(ItlP2p::CoexistenceSnapshot::name(i),n);
+                if(n)n->release();
+            }
+            if(d)d->release();
         }
         if (ok) ok = serializeIbssExperiment(dict,ibss);
         if (ok) ok = dict->serialize(serializer);

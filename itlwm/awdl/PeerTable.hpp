@@ -19,7 +19,6 @@
 namespace ItlAwdl {
 
 constexpr unsigned kMaxPeers = 16;
-constexpr uint32_t kPeerTimeoutUs = 2000000;  // reference default, 2 s
 constexpr uint32_t kElectionMetricInit = 60;  // our own starting metric
 constexpr uint32_t kElectionCounterInit = 0;
 constexpr uint32_t kElectionTreeMaxHeight = 10;

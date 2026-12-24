@@ -8,7 +8,7 @@ namespace ItlAwdl {
 template<class Ops> class NativeControlAdapter {
 public:
     using Owner=typename Ops::Owner;
-    struct Sample { NativeSearchOwner search;bool qualified=false;uint64_t now=0; };
+    struct Sample { NativeSearchOwner search;bool qualified=false;uint64_t now=0;bool publishReady=true; };
 private:
     NativeControlLease lease;
     Owner *owner=nullptr;
@@ -43,7 +43,10 @@ public:
             if(!owner||calling)return;
             auto s=ops.sample(owner);
             lease.observe(lease.epoch,s.search,s.qualified,s.now);
-            if(lease.phase==NativeControlLease::Phase::Publishing)up=true;
+            if(lease.phase==NativeControlLease::Phase::Publishing){
+                if(!s.publishReady)return;
+                up=true;
+            }
             else {
                 // An offer cancelled before dispatch still needs conservative DOWN.
                 if(lease.upInFlight)lease.published(lease.epoch,false,s.search,s.qualified,s.now);

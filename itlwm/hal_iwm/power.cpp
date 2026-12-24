@@ -215,6 +215,10 @@ iwm_power_update_device(struct iwm_softc *sc)
     
     if (ic->ic_opmode != IEEE80211_M_MONITOR)
         cmd.flags = htole16(IWM_DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK);
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    // The LISTENER owns device PS until teardown; restore recomputes current policy.
+    if (getMainWorkLoop()->inGate() && awdlListenerContextTrace.power.deferPolicy()) return 0;
+#endif
     
     return iwm_send_cmd_pdu(sc,
                             IWM_POWER_TABLE_CMD, 0, sizeof(cmd), &cmd);

@@ -223,13 +223,19 @@ iwm_poll_bit(struct iwm_softc *sc, int reg, uint32_t bits, uint32_t mask,
 int ItlIwm::
 iwm_nic_lock(struct iwm_softc *sc)
 {
+    return iwm_nic_lock(sc, true);
+}
+
+int ItlIwm::
+iwm_nic_lock(struct iwm_softc *sc, bool wait)
+{
     if (sc->sc_nic_locks > 0) {
         sc->sc_nic_locks++;
         return 1; /* already locked */
     }
 
-    IWM_SETBITS(sc, IWM_CSR_GP_CNTRL,
-        IWM_CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+    const uint32_t control = IWM_READ(sc, IWM_CSR_GP_CNTRL);
+    IWM_WRITE(sc, IWM_CSR_GP_CNTRL, control | IWM_CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
 
     if (sc->sc_device_family >= IWM_DEVICE_FAMILY_8000)
         DELAY(2);
@@ -237,12 +243,15 @@ iwm_nic_lock(struct iwm_softc *sc)
     if (iwm_poll_bit(sc, IWM_CSR_GP_CNTRL,
         IWM_CSR_GP_CNTRL_REG_VAL_MAC_ACCESS_EN,
         IWM_CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY
-         | IWM_CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP, 150000)) {
+         | IWM_CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP, wait ? 150000 : 0)) {
         sc->sc_nic_locks++;
         return 1;
     }
 
-    XYLog("%s: acquiring device failed\n", DEVNAME(sc));
+    if (wait)
+        XYLog("%s: acquiring device failed\n", DEVNAME(sc));
+    else if (!(control & IWM_CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ))
+        IWM_CLRBITS(sc, IWM_CSR_GP_CNTRL, IWM_CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
     return 0;
 }
 

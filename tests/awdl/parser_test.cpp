@@ -27,6 +27,13 @@ int main() {
     for (uint8_t flag : {1,2,4,0x40}) { f=frame(); f[1]=flag; assert(inspect(f.data(),f.size(),s)==Result::Unsupported); }
     f=frame(); f[22]=1; assert(inspect(f.data(),f.size(),s)==Result::Unsupported);
     f=frame(); f[1]=0x80; f.insert(f.begin()+24,4,0); assert(inspect(f.data(),f.size(),s)==Result::Valid);
+    f=frame(); f[30]=3; f.insert(f.end(),{6,1,0,7});
+    const auto base=f.size();
+    f.resize(base+8,0); assert(nativeMifLength(f.data(),f.size())==base);
+    f.back()=1; assert(nativeMifLength(f.data(),f.size())==f.size()); f.back()=0;
+    f[30]=0; assert(nativeMifLength(f.data(),f.size())==f.size()); f[30]=3;
+    f[41]=9; assert(nativeMifLength(f.data(),f.size())==f.size()); // zeros inside the TLV
+    f[41]=20; assert(nativeMifLength(f.data(),f.size())==f.size()); // truncated value
     // Unaligned buffer and deterministic malformed-input corpus under sanitizers.
     f=frame(); f.insert(f.begin(),0); assert(inspect(f.data()+1,f.size()-1,s)==Result::Valid);
     uint32_t rng=12345;

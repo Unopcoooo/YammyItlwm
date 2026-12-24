@@ -5,6 +5,7 @@
 #include <Airport/macOS15/IO80211AWDLProtocol.h>
 #include <libkern/OSAtomic.h>
 #include <IOKit/IOLocks.h>
+#include "../itlwm/awdl/NativeAbi.hpp"
 #include "../itlwm/awdl/NativeControlPin.hpp"
 struct ItlAwdlBSDControl;
 class ItlAwdlInterface : public IO80211AWDLProtocol {
@@ -170,11 +171,13 @@ public:
     bool probeBindBSDControl(ifnet_t interface, IORegistryEntry *legacy);
     void probeUnbindBSDControl();
     void postAvailabilityWindowEvent(bool start, uint32_t firmwareStartGp2,
-                                     uint16_t awNumber);
+                                     uint16_t awNumber, uint32_t channel,bool wide80);
     OSNumber *probeFreeMarker = nullptr;
     volatile SInt32 probeProtocolCalls = 0;
     bool probeBpfFreed = false;
-    bool probeStopDone = false;
+    ItlAbi::StopFlag probeStopDone;
+    uint8_t nativeSequence[ItlAbi::Sequence24H32::Bytes]={}; // Protected by the template lock, scoped to this interface.
+    bool probeFactoryCreated = false; // Set before publication, immutable afterwards.
     IOLock *probeBSDLock = nullptr;
     ItlAwdlBSDControl *probeBSDControl = nullptr;
     ItlAwdl::NativeControlPin probeControlPin;
@@ -183,5 +186,5 @@ private:
     IOReturn unsupportedProtocol(unsigned method);
 };
 static_assert(sizeof(IO80211AWDLProtocol) == 0x120, "Native AWDLProtocol size");
-static_assert(sizeof(ItlAwdlInterface) == 0x150, "Native base plus probe state");
+static_assert(sizeof(ItlAwdlInterface) == 0x150 + 400, "Native base plus probe state");
 #endif

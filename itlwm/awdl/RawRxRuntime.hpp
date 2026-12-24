@@ -2,6 +2,7 @@
 #pragma once
 // Pin the pure decoder's offsets to the actual firmware structures we compile.
 static_assert(sizeof(iwm_rx_mpdu_desc)==48,"MQ descriptor ABI");
+static_assert(offsetof(iwm_rx_mpdu_desc,phy_info)==5 && IWM_RX_MPDU_PHY_AMPDU==(1u<<5),"MQ aggregation ABI");
 static_assert(offsetof(iwm_rx_mpdu_desc,status)==12,"MQ status ABI");
 static_assert(offsetof(iwm_rx_mpdu_desc,v1.channel)==34,"MQ channel ABI");
 static_assert(offsetof(iwm_rx_mpdu_desc,v1.gp2_on_air_rise)==36,"MQ GP2 ABI");

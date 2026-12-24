@@ -9,5 +9,6 @@ struct ItlAwdlDataCall {
     uint8_t local[6]={};
     bool (*linkAction)(OSObject *,bool)=nullptr;
     int (*bsdInputAction)(OSObject *,const uint8_t *,size_t)=nullptr;
+    bool externalBsdWriter=false;
     const void *packets=nullptr;unsigned count=0,result=0;
 };

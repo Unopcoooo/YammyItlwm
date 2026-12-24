@@ -45,6 +45,11 @@ int main(){
  assert(listenerDescriptor(r,frame,n,cmdAddress,scratch,seg,2,63,2,1,2000,cmd,tfd,sched));
  assert(cmd.hdr.qid==2);cmd.hdr.qid=3;
  assert(!memcmp(&cmd,&expectedCmd,sizeof(cmd))&&!memcmp(&tfd,&expectedTfd,sizeof(tfd))&&sched==expectedSched);
+ assert(monitorStationDescriptor(false,2,2,frame,n,cmdAddress,scratch,seg,2,63,2,1,2000,cmd,tfd,sched));
+ assert(cmd.hdr.qid==2 && reinterpret_cast<iwm_tx_cmd*>(cmd.data)->sta_id==2);
+ assert(sched==ItlAwdl::auxUnencryptedSchedulerEntry(uint16_t(n),2));
+ cmd.hdr.qid=3;reinterpret_cast<iwm_tx_cmd*>(cmd.data)->sta_id=3;
+ assert(!memcmp(&cmd,&expectedCmd,sizeof(cmd)) && !memcmp(&tfd,&expectedTfd,sizeof(tfd)));
  for(unsigned bad=0;bad<14;++bad){
   auto resources=r;auto segments=std::vector<Segment>(seg,seg+2);uint64_t ca=cmdAddress,sa=scratch;unsigned slot=63,antenna=2,priority=1,count=2,lifetime=2000;
   auto bytes=std::vector<uint8_t>(frame,frame+n);

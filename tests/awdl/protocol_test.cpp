@@ -1,4 +1,5 @@
 #include "../../itlwm/awdl/ProtocolModel.hpp"
+#include "../../itlwm/awdl/PeerMulticastWindow.hpp"
 #include <assert.h>
 #include <stdio.h>
 #include <vector>
@@ -48,6 +49,26 @@ int main() {
     assert(audited.peers[0].timing.streak==3&&audited.peers[0].timing.consistent);
     timed[15]=3;assert(ingestAdvertisement(audited,self,timed.data(),timed.size(),102048)==IngestResult::Accepted);
     assert(audited.peers[1].timing.streak==1&&audited.peers[0].timing.streak==3);
+    // A new sample can corroborate a sparse peer across a missed cycle. A model
+    // restart discards the old sample, and the data gate still ages the new one.
+    {
+        auto shared=fixture();PeerTable peers={};
+        const uint32_t oldRx=601878602,newRx=603386832;
+        le16(shared,44,40);le16(shared,72,44269);
+        assert(ingestAdvertisement(peers,self,shared.data(),shared.size(),oldRx,true)==IngestResult::Accepted);
+        le16(shared,44,39);le16(shared,72,44361);
+        auto cold=peers;
+        assert(ingestAdvertisement(cold,self,shared.data(),shared.size(),newRx,true,true)==IngestResult::Accepted);
+        assert(cold.peers[0].timing.streak==1 && !cold.peers[0].timing.consistent);
+        assert(ingestAdvertisement(peers,self,shared.data(),shared.size(),newRx,true)==IngestResult::Accepted);
+        auto &peer=peers.peers[0];peer.diagnosticId=1;
+        assert(peer.timing.streak==2 && peer.timing.consistent && peer.syncReceivedGp2==newRx);
+        PeerMulticastWindow live,stale;
+        live.consider(peer,newRx,true,149,false,true);
+        assert(live.peer==1);
+        stale.consider(peer,newRx+1048576+1,true,149,false,true);
+        assert(!stale.hasSchedule && !stale.peer);
+    }
     Advertisement advert;
     auto frame=fixture();
     assert(decodeAdvertisement(frame.data(),frame.size(),advert)==AdvertisementResult::Valid);

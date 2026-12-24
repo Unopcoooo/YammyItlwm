@@ -8,6 +8,7 @@
 
 #ifndef AirportWCL_hpp
 #define AirportWCL_hpp
+#include "../../itlwm/awdl/NativeAbi.hpp"
 
 #include <stdint.h>
 #include <stddef.h>
@@ -403,6 +404,7 @@ inline bool probeChannel(bool active, bool passiveOnly, bool dfs) {
 }
 
 struct ScanRequest {
+    bool fromList;
     uint32_t identifier;
     uint32_t type;
     uint8_t ssid[32];
@@ -416,26 +418,51 @@ inline bool scanChannelSelected(const uint8_t *channels, bool restricted, unsign
     return !restricted || (channel < 256 && (channels[channel / 8] & (1U << (channel % 8))));
 }
 
-inline bool decodeScan(const void *buffer, size_t length, ScanRequest &out) {
-    if (!buffer || length < 0x58)
+inline bool replaceWildcardScan(const ScanRequest &next, uint32_t busy, bool unassociated,
+                                bool completed, bool owned, bool joining, unsigned priorLength) {
+    return next.fromList && next.ssidLength && next.type != 2 && busy == 1 &&
+           unassociated && !completed && owned && !joining && !priorLength;
+}
+
+inline bool decodeScan(const void *buffer, size_t length, ScanRequest &out, bool verifiedList=false) {
+    using W=ItlAbi::WclRequest;
+    if (!buffer || length < W::ScanList)
         return false;
     const uint8_t *p = static_cast<const uint8_t *>(buffer);
-    uint32_t count = read32(p + 0x54), ssidLength = read32(p + 0x1c);
-    uint32_t type = read32(p + 0x40);
+    uint32_t count = read32(p + W::ScanCount), ssidLength = read32(p + W::SsidLength);
+    uint32_t type = read32(p + W::ScanType);
     if (count > 400 || ssidLength > 32 || type < 1 || type > 4 ||
-        length < 0x58 + size_t(count) * 12)
+        length < W::ScanList + size_t(count) * W::ScanStride)
         return false;
     out = {};
     out.identifier = read32(p);
     out.type = type;
     out.ssidLength = ssidLength;
     out.channelCount = count;
-    memcpy(out.ssid, p + 0x20, ssidLength);
-    memcpy(out.bssid, p + 0x14, 6);
+    memcpy(out.ssid, p + W::Ssid, ssidLength);
+    // API46 exposes one directed probe here. Keep the explicit SSID first.
+    // Never probe names from passive, truncated or unverified list requests.
+    if (verifiedList && !ssidLength && type != 2 && length >= W::ScanNames) {
+        const uint32_t n = read32(p + W::ScanNameCount);
+        if (n > W::NameLimit || n > (length - W::ScanNames) / W::NameStride)
+            return false;
+        for (uint32_t i=0; i<n; ++i) {
+            const auto entry=p+W::ScanNames+i*W::NameStride;
+            const uint32_t size=read32(entry+W::NameLength);
+            if (read32(entry+W::NameVersion)!=1 || !size || size>sizeof(out.ssid))
+                continue;
+            memcpy(out.ssid,entry+W::NameBytes,size);
+            out.ssidLength=size;
+            out.fromList=true;
+            break;
+        }
+        if (n && !out.fromList) return false;
+    }
+    memcpy(out.bssid, p + W::ScanBssid, 6);
     // Native entries are apple80211_channel: version, channel, flags (12 bytes).
     for (uint32_t i = 0; i < count; ++i) {
-        const uint8_t *entry = p + 0x58 + size_t(i) * 12;
-        uint32_t channel = read32(entry + 4), flags = read32(entry + 8);
+        const uint8_t *entry = p + W::ScanList + size_t(i) * W::ScanStride;
+        uint32_t channel = read32(entry + W::Channel), flags = read32(entry + W::ChannelFlags);
         // Do not confuse 6 GHz channel numbers with overlapping 2.4 GHz ones.
         if (!channel || channel > 196 || (flags & 0x2000))
             continue;
@@ -504,35 +531,36 @@ inline LegacyAuth classifyLegacyAuth(const JoinRequest &j) {
 }
 
 inline bool decodeJoin(const void *buffer, size_t length, JoinRequest &out) {
-    if (!buffer || length < 0x218)
+    using W=ItlAbi::WclRequest;
+    if (!buffer || length < W::JoinList)
         return false;
     const uint8_t *p = static_cast<const uint8_t *>(buffer);
-    uint32_t count = read32(p + 0x214), ssidLength = read32(p + 0x1c);
-    uint32_t keyLength = read32(p + 0x44);
-    uint16_t rsnLength = read16(p + 0xd4);
+    uint32_t count = read32(p + W::JoinCount), ssidLength = read32(p + W::SsidLength);
+    uint32_t keyLength = read32(p + W::KeyLength);
+    uint16_t rsnLength = read16(p + W::RsnLength);
     if (!count || count > 10 || !ssidLength || ssidLength > 32 ||
-        keyLength > 32 || rsnLength > 257 || length < 0x218 + size_t(count) * 18)
+        keyLength > 32 || rsnLength > 257 || length < W::JoinList + size_t(count) * W::JoinStride)
         return false;
-    if (p[0x21c] & 1)
+    if (p[W::JoinBssid] & 1)
         return false;
     uint8_t addressBits = 0;
     for (unsigned i = 0; i < 6; ++i)
-        addressBits |= p[0x21c + i];
+        addressBits |= p[W::JoinBssid + i];
     if (!addressBits)
         return false;
     out = {};
-    out.lowerAuth = read32(p + 0x10);
-    out.upperAuth = read32(p + 0x14);
+    out.lowerAuth = read32(p + W::LowerAuth);
+    out.upperAuth = read32(p + W::UpperAuth);
     out.ssidLength = ssidLength;
-    memcpy(out.ssid, p + 0x20, ssidLength);
+    memcpy(out.ssid, p + W::Ssid, ssidLength);
     out.keyLength = keyLength;
-    out.keyCipher = read32(p + 0x48);
-    out.keyIndex = read16(p + 0x4e);
-    memcpy(out.key, p + 0x50, keyLength);
-    memcpy(out.bssid, p + 0x21c, 6);
-    out.channelSpec = read16(p + 0x228);
+    out.keyCipher = read32(p + W::KeyCipher);
+    out.keyIndex = read16(p + W::KeyIndex);
+    memcpy(out.key, p + W::Key, keyLength);
+    memcpy(out.bssid, p + W::JoinBssid, 6);
+    out.channelSpec = read16(p + W::ChannelSpec);
     out.rsnLength = rsnLength;
-    memcpy(out.rsn, p + 0xd6, rsnLength);
+    memcpy(out.rsn, p + W::Rsn, rsnLength);
     return true;
 }
 

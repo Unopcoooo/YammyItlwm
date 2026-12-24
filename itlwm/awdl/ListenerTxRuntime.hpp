@@ -1,14 +1,11 @@
 #pragma once
 #include "SingleFrameAdapter.hpp"
 #include "Channel6Policy.hpp"
-struct ItlListenerTxPort {
- struct Buffer {
-  uint64_t commandAddress=0,scratchAddress=0;ItlIbss::Segment segments[18]={};unsigned count=0;
-  const uint8_t *frame=nullptr;size_t length=0;uint8_t storage[2304]={};mbuf_t m=nullptr;
- };
- ItlIwm *hal;ItlIbss::SingleFrameAdapter<ItlListenerTxPort,true> adapter;
- unsigned rejectionDetail=0,calls=0;bool retiring=false,stopEvidence=false,mismatch=false;mbuf_t held=nullptr;
- explicit ItlListenerTxPort(ItlIwm *h):hal(h),adapter(*this){}
+#include "ListenerDmaRuntime.hpp"
+struct ItlListenerTxPort : ItlListenerDma {
+ ItlIbss::SingleFrameAdapter<ItlListenerTxPort,true> adapter;
+ unsigned rejectionDetail=0,calls=0;bool retiring=false,stopEvidence=false,mismatch=false;
+ explicit ItlListenerTxPort(ItlIwm *h):ItlListenerDma(h),adapter(*this){}
  void record(const char *name,uint32_t value){
   if(!strcmp(name,"AWDLIbssTxRejectStage"))hal->awdlIbssExperimentEvent(57,9,int(value),rejectionDetail,0);
  }
@@ -73,10 +70,6 @@ struct ItlListenerTxPort {
 #endif
  }
  bool healthy(){rejectionDetail=retiring?11:radioRejection(hal,true);return !rejectionDetail;}
- bool ringIdle(unsigned slot){
-  if(slot>=IWM_TX_RING_COUNT)return false;auto sc=&hal->com;auto ring=&sc->txq[2];auto data=&ring->data[slot];
-  return ring->desc && ring->cmd && sc->sched_dma.vaddr && !ring->queued && ring->cur==int(slot) && ring->tail==int(slot) && !data->m && !data->in && data->map && data->cmd_paddr && data->scratch_paddr;
- }
  bool snapshot(ItlIbss::TxContext &c){
   if(!healthy())return false;auto sc=&hal->com;auto &s=hal->awdlIbssExclusive.session;
   c.resources=s.resources;c.generation=generation();c.slot=unsigned(sc->txq[2].cur);c.now=now();c.leaseEnd=hal->awdlIbssExclusive.deadline;
@@ -97,48 +90,19 @@ struct ItlListenerTxPort {
   return true;
  }
  bool prepareBuffer(const uint8_t *frame,size_t length,Buffer &b){
-  rejectionDetail=0;
 #ifndef AIRPORT_VTD
   return refuse(1);
 #else
-  if(length>sizeof(b.storage) || length<40)return refuse(100);
-  if(held)return refuse(101);
-  memcpy(b.storage,frame,length);b.frame=b.storage;b.length=length;
-  if(memcmp(frame+10,hal->com.sc_ic.ic_myaddr,6))return refuse(102);
-  const uint8_t awdlBssid[]={0,0x25,0,0xff,0x94,0x73};if(memcmp(frame+16,awdlBssid,6))return refuse(103);
-  unsigned chunks=1;
-  if(mbuf_allocpacket(MBUF_DONTWAIT,length,&chunks,&b.m) || !b.m)return refuse(104);
-  held=b.m;
-  if(mbuf_next(b.m))return refuse(105);
-  if(mbuf_maxlen(b.m)<length)return refuse(106);
-  mbuf_setlen(b.m,length);mbuf_pkthdr_setlen(b.m,length);memcpy(mbuf_data(b.m),b.storage,length);mbuf_adj(b.m,24);
-  if(mbuf_len(b.m)!=length-24 || mbuf_pkthdr_len(b.m)!=length-24)return refuse(107);
-  auto ring=&hal->com.txq[2];const unsigned slot=unsigned(ring->cur);if(!ringIdle(slot))return refuse(108);
-  auto data=&ring->data[slot];IOPhysicalSegment segments[18];unsigned count=bus_dmamap_packet(data->map,b.m,segments,18,false);
-  if(!count)return refuse(109);
-  if(count>18)return refuse(110);
-  b.commandAddress=data->cmd_paddr;b.scratchAddress=data->scratch_paddr;b.count=count;
-  for(unsigned i=0;i<count;++i){if(segments[i].length>UINT32_MAX)return refuse(111);b.segments[i]={segments[i].location,uint32_t(segments[i].length)};}
-  __sync_synchronize();
-  if(!data->map->dma.vaddr||data->map->dma.size<length-24||memcmp(data->map->dma.vaddr,b.storage+24,length-24))return refuse(112);
-  return true;
+  rejectionDetail=prepare(frame,length,hal->com.sc_ic.ic_myaddr,b);return !rejectionDetail;
 #endif
  }
- void discardBuffer(Buffer &b){auto m=b.m;b.m=nullptr;held=nullptr;if(m)mbuf_freem(m);}
  void stage(const ItlIbss::TxContext &c,Buffer &b,const iwm_device_cmd &command,const iwm_tfd &tfd,uint16_t scheduler){
-  auto sc=&hal->com;auto ring=&sc->txq[2];auto data=&ring->data[c.slot];
-  memcpy(&ring->cmd[c.slot],&command,sizeof(command));memcpy(&ring->desc[c.slot],&tfd,sizeof(tfd));
-  data->m=b.m;data->in=nullptr;data->totlen=int(b.length);data->fc=htole16(ItlAwdl::dataLe16(b.storage));data->txrate=data->txmcs=0;memset(&data->info,0,sizeof(data->info));
-  auto table=static_cast<iwm_agn_scd_bc_tbl*>(sc->sched_dma.vaddr);auto bc=htole16(scheduler);table[2].tfd_offset[c.slot]=bc;
-  if(c.slot<IWM_TFD_QUEUE_SIZE_BC_DUP)table[2].tfd_offset[IWM_TFD_QUEUE_SIZE_MAX+c.slot]=bc;
-  ring->cur=(c.slot+1)%IWM_TX_RING_COUNT;++ring->queued;__sync_synchronize();
+  ItlListenerDma::stage(c.slot,b,command,tfd,scheduler);
  }
- void doorbell(const ItlIbss::TxContext &){IWM_WRITE(&hal->com,IWM_HBUS_TARG_WRPTR,(2<<8)|hal->com.txq[2].cur);record("AWDLIbssTxSubmitted",1);}
- bool matching(unsigned slot){if(slot>=IWM_TX_RING_COUNT)return false;auto ring=&hal->com.txq[2];return held&&ring->data[slot].m==held&&ring->queued==1&&ring->tail==int(slot)&&ring->cur==int((slot+1)%IWM_TX_RING_COUNT);}
+ void doorbell(const ItlIbss::TxContext &){ItlListenerDma::doorbell();record("AWDLIbssTxSubmitted",1);}
  void reclaim(const ItlIbss::TxContext &c,Buffer &b){
-  if(!matching(c.slot)){mismatch=true;record("AWDLIbssTxMismatch",1);hal->awdlIbssExclusive.resetRequested=true;return;}
-  auto sc=&hal->com;auto ring=&sc->txq[2];auto data=&ring->data[c.slot];hal->iwm_reset_sched(sc,2,int(c.slot),c.resources.mcastSta);
-  ring->queued=0;ring->tail=ring->cur;b.m=nullptr;held=nullptr;record("AWDLIbssTxReclaimed",1);hal->iwm_txd_done(sc,data);
+  if(!ItlListenerDma::reclaim(c.slot,c.resources.mcastSta,b)){mismatch=true;record("AWDLIbssTxMismatch",1);hal->awdlIbssExclusive.resetRequested=true;return;}
+  record("AWDLIbssTxReclaimed",1);
  }
  bool flush(uint32_t mask){
   if(!inGate() || hal->getMainWorkLoop()->onThread() || mask!=(1u<<2))return false;

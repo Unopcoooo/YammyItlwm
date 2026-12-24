@@ -653,6 +653,9 @@ iwm_stop_device(struct iwm_softc *sc)
         return;
     }
     dmaEpoch++;
+#ifdef AIRPORT_WCL
+    awdlCoexistResourceInvalidate();
+#endif
 #endif
     XYLog("%s\n", __FUNCTION__);
     int chnl, ntries;
@@ -725,6 +728,9 @@ iwm_stop_device(struct iwm_softc *sc)
 
     for (qid = 0; qid < nitems(sc->txq); qid++)
         iwm_reset_tx_ring(sc, &sc->txq[qid]);
+#ifdef AIRPORT_WCL
+    awdlSharedHardwareStopped();
+#endif
 #endif
 #ifdef AIRPORT_WCL
     awdlRocQuiesced();

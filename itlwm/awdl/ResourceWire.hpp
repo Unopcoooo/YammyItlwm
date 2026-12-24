@@ -22,6 +22,7 @@ inline bool decodeResourceWire(uint32_t id,const void *data,size_t length,Resour
         } else if(length==sizeof(iwm_phy_context_cmd_uhb)) {
             c.channel=word(16);detail=uint32_t(p[20])|(uint32_t(p[21])<<8)|(uint32_t(p[22])<<16);
         } else return false;
+        c.phyBytes=uint32_t(length);for(size_t i=0;i<length/4;++i)c.phyWire[i]=word(i*4);
     } else if(id==0x28) {
         static_assert(offsetof(iwm_mac_ctx_cmd,filter_flags)==52 && offsetof(iwm_mac_ctx_cmd,tsf_id)==12,"MAC offsets");
         c.kind=ResourceKind::Mac;

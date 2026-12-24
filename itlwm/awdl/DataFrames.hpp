@@ -8,6 +8,7 @@
 #include <string.h>
 #endif
 namespace ItlAwdl {
+constexpr unsigned kRxBaWindowCapacity=64;
 // Wire layout cross-checked with OWL tx.c/rx.c. No radiotap or FCS here.
 constexpr size_t kDataMtu=1500, kEtherDataMax=14+kDataMtu, kAwdlDataMax=40+kDataMtu;
 enum class DataError { Ok, Length, Address, Protocol, Layout, Peer, Capacity, Alias };
@@ -58,6 +59,33 @@ inline DataError encodeData(const uint8_t *eth,size_t n,const uint8_t local[6],
     out[34]=uint8_t(awdlSequence);out[35]=uint8_t(awdlSequence>>8);
     out[38]=0x86;out[39]=0xdd;memcpy(out+40,eth+14,n-14);used=size;
     return DataError::Ok;
+}
+inline bool quicInitial(const uint8_t *payload,unsigned bytes){
+  if(bytes<1200)return false;
+  const uint32_t version=(uint32_t(dataBe16(payload+1))<<16)|dataBe16(payload+3);
+  const unsigned type=payload[0]&0xf0;
+  if(!((version==1 && type==0xc0) || (version==0x6b3343cf && type==0xd0)))return false;
+  const auto destination=payload[5];
+  return destination<=20 && payload[6+destination]<=20;
+ }
+inline bool quicHandshake(const uint8_t *payload,unsigned bytes){
+    if(bytes<7)return false;
+    const uint32_t version=(uint32_t(dataBe16(payload+1))<<16)|dataBe16(payload+3);
+    const unsigned type=payload[0]&0xf0;
+    if(!((version==1 && type==0xe0) || (version==0x6b3343cf && type==0xf0)))return false;
+    const unsigned destination=payload[5];
+    if(destination>20 || 6+destination>=bytes)return false;
+    const unsigned source=payload[6+destination];
+    if(source>20)return false;
+    const unsigned lengthOffset=7+destination+source;
+    if(lengthOffset>=bytes)return false;
+    const unsigned lengthBytes=1u<<(payload[lengthOffset]>>6);
+    if(lengthBytes>bytes-lengthOffset)return false;
+    uint64_t packetLength=payload[lengthOffset]&0x3f;
+    for(unsigned i=1;i<lengthBytes;++i)
+        packetLength=(packetLength<<8)|payload[lengthOffset+i];
+    // Header protection samples four bytes past the packet number offset.
+    return packetLength>=20 && packetLength<=bytes-lengthOffset-lengthBytes;
 }
 inline DataError decodeData(const uint8_t *frame,size_t n,const uint8_t local[6],
                             const uint8_t peer[6],uint8_t *out,size_t cap,size_t &used,

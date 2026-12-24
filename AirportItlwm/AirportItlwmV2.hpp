@@ -287,6 +287,7 @@ public:
     // returns null even for its own AP role (measured in probe27), because a driver
     // is expected to supply the concrete class. Supplying it here is what makes the
     // family's virtual-interface machinery work at all.
+    bool verifyNativeLayout(const char *phase="AWDLAbiBoot");
     IO80211VirtualInterface *createVirtualInterface(ether_addr *ether, UInt role) override;
     // Set only when a request to create the AWDL virtual interface succeeds, so
     // that a failed attempt leaves this null rather than a half-built interface.

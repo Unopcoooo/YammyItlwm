@@ -68,18 +68,19 @@ inline AdvertisementResult decodeAdvertisement(const uint8_t *frame, size_t leng
 }
 enum class IngestResult { Accepted, Rejected, Self, Full, Downgrade };
 inline IngestResult ingestAdvertisement(PeerTable &table, const uint8_t self[6],
-                                       const uint8_t *frame, size_t length, uint32_t receivedGp2) {
+                                       const uint8_t *frame, size_t length, uint32_t receivedGp2, bool sharedReacquisition=false, bool resetOnAccept=false) {
     Advertisement advert;
     if (decodeAdvertisement(frame, length, advert) != AdvertisementResult::Valid) return IngestResult::Rejected;
     if (peerSameAddress(advert.sender, self)) return IngestResult::Self;
-    peerTableAge(table, receivedGp2, kPeerTimeoutUs);
+    if (resetOnAccept) peerTableReset(table);
+    else peerTableAge(table, receivedGp2, kPeerTimeoutUs);
     Peer *existing = peerTableFind(table, advert.sender);
     // Keep a live v2 peer's state intact on a v1-only advertisement; expiry
     // permits a newly observed v1 peer. No partial field refresh on rejection.
     if (existing && existing->sawV2 && !advert.election.v2) return IngestResult::Downgrade;
     Peer *peer = peerTableTouch(table, advert.sender, receivedGp2);
     if (!peer) return IngestResult::Full;
-    peer->timing.observe(advert.sync, advert.channels, receivedGp2,advert.txDelayUs);
+    peer->timing.observe(advert.sync, advert.channels, receivedGp2,advert.txDelayUs,sharedReacquisition);
     peer->election = advert.election; peer->channels = advert.channels;
     peer->sync = advert.sync; peer->syncReceivedGp2 = receivedGp2;
     peer->hasElection = peer->hasChannels = peer->hasSync = true;

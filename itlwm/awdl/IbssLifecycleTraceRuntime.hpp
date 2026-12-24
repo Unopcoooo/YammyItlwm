@@ -26,9 +26,12 @@ void ItlIwm::awdlIbssLifecycleSource(ItlIbss::LifeCode code,uint32_t detail) {
         uint32_t(com.ns_nstate),context,detail,d.lifecycleThreadTag(reinterpret_cast<uintptr_t>(current_thread()))));
 }
 
-// Called once during attach, before ordinary enable/init. No timer or radio action.
+// Explicit boot trace or administrator trial only. No timer or radio action.
 void ItlIwm::awdlIbssPassiveTraceStart() {
-    if(awdlProbeCounters)awdlProbeCounters->ibss.armLifecycle(itlAwdlRocNowNs(),240000000000ull);
+    if(awdlProbeCounters){
+        awdlProbeCounters->ibss.set(ItlIbss::ExperimentObservation::PassiveTrace,1);
+        awdlProbeCounters->ibss.armLifecycle(itlAwdlRocNowNs(),240000000000ull);
+    }
 }
 
 // Called only with a stack copy of the error table already read by iwm_nic_error.

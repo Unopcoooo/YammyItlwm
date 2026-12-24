@@ -7,7 +7,8 @@ enum class LifeCode : uint32_t {
     StopEnter=0x50005, StopAdvanced=0x50006, InitEnter=0x50007, InitAdvanced=0x50008,
     InitTaskEnter=0x50009, InitTaskDenied=0x5000a, IrqRfKill=0x5000b,
     IrqSwError=0x5000c, IrqHwError=0x5000d, WatchdogReset=0x5000e,
-    RecoveryCancelled=0x5000f, InitTaskResult=0x50010, IrqDmaError=0x50011
+    RecoveryCancelled=0x5000f, InitTaskResult=0x50010, IrqDmaError=0x50011, StateTransitionError=0x50012, MacRetryCoalesced=0x50013, StaleTransition=0x50014,
+    MacInitWait=0x50015, MacInitFault=0x50016, MacInitDone=0x50017, OfflineMacCommand=0x50018
 };
 enum LifeContext : uint32_t { InGate=1,OnEventThread=2,OwnsRadio=4,MacPending=8,PublishedPhase=16 };
 inline ExperimentRows::Row lifecycleRow(LifeCode code,uint64_t ns,uint32_t generation,

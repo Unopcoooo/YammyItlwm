@@ -15,9 +15,10 @@ constexpr uint32_t kAvailabilityWindowStartEvent = 41;
 constexpr uint32_t kAvailabilityWindowEndEvent = 43;
 typedef void (*AvailabilityWindowEventHandler)(void *context, bool start,
                                                 uint32_t firmwareStartGp2,
-                                                uint16_t awNumber);
+                                                uint16_t awNumber, uint32_t channel,bool wide80);
 inline void encodeAvailabilityWindowStart(uint8_t event[36], const uint8_t address[6],
-                                           uint32_t firmwareStartGp2, uint16_t awNumber) {
+                                           uint32_t firmwareStartGp2, uint16_t awNumber,
+                                           uint32_t channel, uint32_t channelFlags) {
     for (unsigned i = 0; i < 36; ++i) event[i] = 0;
     event[0] = uint8_t(awNumber); event[1] = uint8_t(awNumber >> 8);
     for (unsigned i = 0; i < 6; ++i) event[8 + i] = event[14 + i] = address[i];
@@ -25,6 +26,11 @@ inline void encodeAvailabilityWindowStart(uint8_t event[36], const uint8_t addre
     event[21] = uint8_t(firmwareStartGp2 >> 16);
     event[22] = uint8_t(firmwareStartGp2 >> 8);
     event[23] = uint8_t(firmwareStartGp2);
+    // Native reportDataPathEvents reads the channel and flags as little-endian UInt32s.
+    for (unsigned i = 0; i < 4; ++i) {
+        event[28 + i] = uint8_t(channel >> (8 * i));
+        event[32 + i] = uint8_t(channelFlags >> (8 * i));
+    }
 }
 inline void encodeAvailabilityWindowEnd(uint8_t event[40], uint32_t firmwareGp2,
                                          uint16_t awNumber) {

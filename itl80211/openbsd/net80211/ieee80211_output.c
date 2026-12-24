@@ -1523,6 +1523,9 @@ ieee80211_get_deauth(struct ieee80211com *ic, struct ieee80211_node *ni,
  * [tlv] QoS Capability (802.11e)
  * [tlv] HT Capabilities (802.11n)
  */
+#ifdef AIRPORT_WCL
+#include "instant_hotspot.h"
+#endif
 mbuf_t
 ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
     int type)
@@ -1532,7 +1535,16 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 	u_int8_t *frm;
 	u_int16_t capinfo;
 
+#ifdef AIRPORT_WCL
+    const int hotspot = ic->ic_wcl_join_requested && !ic->ic_wcl_enterprise &&
+        (ic->ic_flags & IEEE80211_F_RSNON) && (ni->ni_rsnprotos & IEEE80211_PROTO_RSN) &&
+        itl_personal_hotspot(ni->ni_rsnie_tlv, ni->ni_rsnie_tlv_len,
+                             ni->ni_intval, ni->ni_bssid[0]);
+#endif
 	m = ieee80211_getmgmt(MBUF_DONTWAIT, MT_DATA,
+#ifdef AIRPORT_WCL
+        (hotspot ? sizeof(itl_hotspot_sta) : 0) +
+#endif
 	    2 + 2 +
 	    ((type == IEEE80211_FC0_SUBTYPE_REASSOC_REQ) ?
 		IEEE80211_ADDR_LEN : 0) +
@@ -1608,6 +1620,12 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
     if (ni->ni_he_requested)
         frm = ieee80211_add_hecaps(frm, ic);
 
+#ifdef AIRPORT_WCL
+    if (hotspot) {
+        memcpy(frm, itl_hotspot_sta, sizeof(itl_hotspot_sta));
+        frm += sizeof(itl_hotspot_sta);
+    }
+#endif
     size_t l = frm - mtod(m, u_int8_t *);
     mbuf_pkthdr_setlen(m, l);
     mbuf_setlen(m, l);

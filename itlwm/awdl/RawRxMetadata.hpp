@@ -15,7 +15,7 @@ enum RawRxStage { RawIngress, RejectCrc, RejectLength, RejectPhy, RejectDecrypt,
 struct RawRxMetadata {
     uint32_t api=0,wireLength=0,length=0,status=0,channel=0,gp2=0;
     uint32_t macContext=0,macPhyIndex=0,filterMatch=0,frameControl=0;
-    uint32_t rateFlags=0;bool rateValid=false;
+    uint32_t rateFlags=0;bool rateValid=false,ampdu=false;
     bool descriptorValid=false,lengthValid=false,statusValid=false,fcValid=false;
     uint8_t receiver[6]={},transmitter[6]={};bool addressValid=false;
 };
@@ -41,7 +41,7 @@ inline RawRxMetadata decodeRawRx(const void *packet,size_t wireLength,bool mq,
         out.status=rawRx16(p+12);out.statusValid=true;
         out.channel=p[34];out.gp2=rawRx32(p+36);out.macContext=p[35];
         out.macPhyIndex=p[7];out.filterMatch=rawRx32(p+24);
-        out.rateFlags=rawRx32(p+28);out.rateValid=true;
+        out.rateFlags=rawRx32(p+28);out.rateValid=true;out.ampdu=(rawRx16(p+5)&(1u<<5))!=0;
     } else {
         out.channel=legacyChannel;out.gp2=legacyGp2;
         if(out.lengthValid && wireLength-header-out.length>=4) {

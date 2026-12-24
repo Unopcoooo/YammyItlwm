@@ -486,14 +486,35 @@ iwm_send_cmd(struct iwm_softc *sc, struct iwm_host_cmd *hcmd)
 #endif
 #ifdef AIRPORT_VTD
     if (!getMainWorkLoop()->inGate()) {
+        // Preserve ownership across synchronous gate acquisition as well as
+        // the response wait. A stopped image cannot submit to the new ring.
+        int ownerGeneration = sc->sc_generation;
         return getMainCommandGate()->runAction(
-            [](OSObject *, void *arg0, void *arg1, void *arg2, void *) -> IOReturn {
-                return static_cast<ItlIwm *>(arg0)->iwm_send_cmd(
-                    static_cast<iwm_softc *>(arg1), static_cast<iwm_host_cmd *>(arg2));
-            }, this, sc, hcmd);
+            [](OSObject *, void *arg0, void *arg1, void *arg2, void *arg3) -> IOReturn {
+                auto station = static_cast<iwm_softc *>(arg1);
+                auto command = static_cast<iwm_host_cmd *>(arg2);
+                if (station->sc_generation != *static_cast<const int *>(arg3)) {
+                    command->resp_pkt = nullptr;
+                    return ENXIO;
+                }
+                return static_cast<ItlIwm *>(arg0)->iwm_send_cmd(station, command);
+            }, this, sc, hcmd, &ownerGeneration);
     }
     uint64_t epoch = dmaEpoch;
     bool submitted = false;
+#ifdef AIRPORT_WCL
+    // The station context is not valid on a calibration image. Old work
+    // may have started before shutdown and reached this gate after restart.
+    if (sc->sc_ic.ic_wcl_mac_reconfig && !(sc->sc_ic.ic_if.if_flags & IFF_RUNNING) &&
+        sc->sc_uc_current == IWM_UCODE_TYPE_INIT &&
+        (hcmd->id == IWM_MAC_CONTEXT_CMD || hcmd->id == IWM_BINDING_CONTEXT_CMD)) {
+        hcmd->resp_pkt = nullptr;
+        awdlIbssLifecycleSource(ItlIbss::LifeCode::OfflineMacCommand, hcmd->id);
+        return ENXIO;
+    }
+    if(!awdlSharedCommandAllowed(hcmd)) {hcmd->resp_pkt=nullptr;return EBUSY;}
+    ItlP2p::CoexistenceObserver::Token coexistenceToken;
+#endif
 #endif
     struct iwm_tx_ring *ring = &sc->txq[sc->cmdqid];
     struct iwm_tfd *desc;
@@ -666,6 +687,9 @@ iwm_send_cmd(struct iwm_softc *sc, struct iwm_host_cmd *hcmd)
     
     DPRINTFN(2, ("%s: sending command 0x%x\n", __func__, code));
 
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    coexistenceToken=awdlCoexistResourceBegin(hcmd,ring->qid,idx);
+#endif
     iwm_update_sched(sc, ring->qid, ring->cur, 0, 0);
     /* Kick command ring. */
 #ifdef AIRPORT_VTD
@@ -689,8 +713,12 @@ iwm_send_cmd(struct iwm_softc *sc, struct iwm_host_cmd *hcmd)
                 break;
             }
         }
-        if (epoch != dmaEpoch || generation != sc->sc_generation)
+        if (epoch != dmaEpoch || generation != sc->sc_generation) {
+#ifdef AIRPORT_WCL
+            awdlCoexistResourceFinish(coexistenceToken,hcmd,ENXIO);
+#endif
             return ENXIO;
+        }
         txdata->commandWaiting = false;
         if (!err) {
             hcmd->resp_pkt = reinterpret_cast<iwm_rx_packet *>(sc->sc_cmd_resp_pkt[idx]);
@@ -717,6 +745,9 @@ iwm_send_cmd(struct iwm_softc *sc, struct iwm_host_cmd *hcmd)
     }
 #endif
 out:
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    awdlCoexistResourceFinish(coexistenceToken,hcmd,err);
+#endif
 #ifdef AIRPORT_VTD
     if (err) {
         if (!submitted && txdata->m) {

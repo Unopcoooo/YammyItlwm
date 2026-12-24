@@ -13,7 +13,7 @@ static void itlNativePublishAwWindow(ItlIwm *hal){
  uint32_t startGp2=0;uint16_t awNumber=0;
  if(!t.awWindow.observe(t.epochGp2,gp2,startGp2,awNumber))return;
  ItlAwdl::gEngine.availabilityWindowEvent(ItlAwdl::gEngine.availabilityWindowContext,
-                                          true,startGp2,awNumber);
+                                          true,startGp2,awNumber,hal->awdlIbssExclusive.session.mac.channel,false);
 }
 // Uses the retained search worker and the existing single-descriptor owner.
 void ItlIwm::awdlNativeControlTxPublish(){
@@ -115,7 +115,7 @@ void ItlIwm::awdlNativeControlTxTick(){
   if(kind==ItlAwdl::BoundedControlSchedule::Mif&&
      !ItlAwdl::buildSelfControlAdvertisement(input,frame,sizeof(frame),length,proof)){fail(9);return;}
  }
- if(!ItlAwdl::appendNativeLinkAdvertisement(frame,sizeof(frame),length)){fail(9);return;}
+ if(!ItlAwdl::appendNativeLinkAdvertisement(frame,sizeof(frame),length,input.radioChannel)){fail(9);return;}
  t.sampleHostNs=before+(after-before)/2;
  auto p=new ItlIbssTxPort(this);if(!p){fail(10);return;}
  if(t.phase!=T::Armed||awdlIbssTxPort||!awdlNativeSearchEnabled()||t.generation!=uint32_t(com.sc_generation)){

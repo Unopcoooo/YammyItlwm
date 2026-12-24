@@ -579,6 +579,7 @@ struct iwm_softc {
 
 	int sc_fw_chunk_done;
 	int sc_init_complete;
+#define IWM_INIT_SW_ABORT 0x04 /* SW_ERR on the current private-address INIT image */
 #define IWM_INIT_COMPLETE	0x01
 #define IWM_CALIB_COMPLETE	0x02
 
@@ -596,6 +597,8 @@ struct iwm_softc {
     int n_cmd_versions;
 	char sc_fw_mcc[3];
     uint16_t sc_fw_mcc_int;
+    uint32_t sc_wifi_mcc_generation;
+    uint16_t sc_wifi_mcc_notice;
 
 	int sc_intmask;
 	int sc_flags;
@@ -650,6 +653,7 @@ struct iwm_softc {
 
 	struct iwm_rx_phy_info sc_last_phy_info;
 	int sc_ampdu_ref;
+#define IWM_MAX_RX_BA_SESSIONS 16
 #define IWM_MAX_BAID   32
     struct iwm_rxba_data sc_rxba_data[IWM_MAX_BAID];
     

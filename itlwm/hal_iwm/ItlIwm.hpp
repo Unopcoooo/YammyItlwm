@@ -22,6 +22,12 @@
 #include "itlhdr.h"
 #ifdef AIRPORT_WCL
 #include "../awdl/ProbeCounters.hpp"
+#include "../awdl/SharedMacResources.hpp"
+#include "../awdl/ListenerContextTrace.hpp"
+#include "../awdl/SharedNativeDiscovery.hpp"
+#include "../awdl/SharedScanPlan.hpp"
+#include "../awdl/ListenerStationLease.hpp"
+#include "../awdl/ListenerRxObservation.hpp"
 #include "../awdl/AuxRoc.hpp"
 #include "../awdl/AuxTx.hpp"
 #include "../awdl/SingleDataProbe.hpp"
@@ -80,6 +86,13 @@ public:
     ItlIbss::BatchControl awdlBatch;
     friend struct ItlIbssTxPort;
     friend struct ItlListenerTxPort;
+    friend struct ItlListenerDma;
+    friend struct ItlSharedManagementTx;
+    void awdlSharedBtObservation(const void *,size_t);
+    bool awdlPeerBlockAck(const iwm_rx_packet *);
+    bool awdlSharedManagementResponse(const iwm_rx_packet *);
+    void awdlSharedTimeEventNotify(const void *,size_t);
+    void awdlSharedManagementStopped();
     ItlIbssTxPort *awdlIbssTxPort=nullptr;
     friend struct ItlIbssPeerPort;
     bool awdlIbssPeerActive();
@@ -133,13 +146,14 @@ public:
     ItlAwdl::NativeSearchOwner awdlNativeSearch;
     ItlAwdl::NativeSearchControlTx awdlNativeControlTx;
     ItlAwdl::NativeDiscoverySession awdlNativeDiscovery;
-    bool awdlNativeDiscoveryReady();
+    bool awdlNativeDiscoveryReady(bool queueDuringScan=false);
     bool awdlNativeDiscoveryOpen(OSObject *owner,uint64_t epoch);
-    int awdlNativeDiscoveryOffer(OSObject *owner,const uint8_t *,size_t);
+    int awdlNativeDiscoveryOffer(OSObject *owner,const uint8_t *,size_t,bool mayWait);
     void awdlNativeDiscoveryStop();
     void awdlNativeDiscoveryTick();
     void awdlNativeDiscoveryReceive(const uint8_t *,size_t,unsigned channel,uint32_t gp2);
     void awdlNativeDiscoveryPublish();
+    void awdlNativeDiscoveryModel(ItlAwdl::DataContext &out);
     bool awdlNativeControlReadable(IOWorkLoop *loop){
 #ifdef AIRPORT_VTD
         return loop&&getMainWorkLoop()==loop&&loop->inGate()&&!dmaDetaching;
@@ -189,6 +203,67 @@ public:
     // AWDL resource observation only; native command behavior is unchanged.
     uint32_t awdlP2pResourceSubmit(uint32_t,uint32_t,uint16_t,const void *,bool);
     void awdlP2pResourceReturn(uint32_t,uint32_t,uint32_t,int,bool,uint32_t);
+    bool awdlSharedResourcesProtected() const {
+#ifdef AIRPORT_VTD
+        return awdlSharedMacResources.protectedResources();
+#else
+        return false;
+#endif
+    }
+#ifdef AIRPORT_VTD
+    ItlP2p::CoexistenceObserver awdlCoexistResources;
+    ItlP2p::ResourceAck awdlCoexistAcks;
+    ItlP2p::SharedMacResources awdlSharedMacResources;
+    bool awdlSharedCommandAllowed(const iwm_host_cmd *);
+    void awdlSharedHardwareStopped();
+    bool awdlSharedReserveMac(unsigned,uint32_t,unsigned,ItlP2p::SharedMacResources::Ticket &,uint32_t role=4);
+    bool awdlSharedReleaseMac(const ItlP2p::SharedMacResources::Ticket &);
+    void awdlSharedInventoryPreflight();
+    ItlP2p::ListenerContextTrace awdlListenerContextTrace;
+    ItlAwdl::SharedNativeDiscovery awdlSharedNative;
+    bool awdlSharedNativeCurrent(bool retainDuringScan=false);
+    bool awdlSharedNativeRoleReady(bool confirmed=false,bool retainDuringScan=false);
+    void awdlSharedNativeLearnPeers();
+    IOReturn awdlSharedNativeStartMaster(OSObject *,uint32_t,bool);
+    void awdlSharedNativeRxTcp(const void *,size_t);
+    void awdlSharedNativeOrdered(const void *,size_t,const ItlAwdl::RawRxMetadata &,uint32_t baModel=0);
+    void awdlSharedNativeExpireRxBa(uint64_t now);
+    void awdlSharedNativeReceive(const void *,size_t,const ItlAwdl::RawRxMetadata &);
+    void awdlSharedNativePublish();
+    ItlP2p::ListenerStationLease awdlListenerStation;
+    bool awdlListenerStationCommandAllowed(const iwm_host_cmd *);
+    bool awdlListenerQueueOwner(int,int,int,int,int,int);
+    ItlP2p::ListenerRxObservation awdlListenerRx;
+    uint32_t awdlWidePhyFailedGeneration=0;
+    ItlAwdl::NativeChannelMask awdlNvmActive,awdlNvmUpper,awdlMccActive,awdlMccUpper,awdlMcc80,awdlMccPrimary20;
+    uint64_t awdl149BeaconDma=0,awdl149BeaconChub=0;
+    uint32_t awdl149BeaconGeneration=0;
+    struct {
+        uint64_t firstHost=0,lastHost=0;
+        uint32_t firstGp2=0,maxDelta=0,count=0;
+    } staRxBatch;
+
+    void awdlFeedSharedPeer(const void *,const ItlAwdl::RawRxMetadata &);
+    bool awdlListenerRxWire(const void *,size_t);
+    void awdlYieldToStationTransition();
+    ItlAwdl::SharedScanPlan awdlScanPlan;
+    bool awdlSharedScanQuiet();
+    uint32_t awdlScanUid=0;
+    uint32_t awdlScanLastReceivedUid=0,awdlScanLastStatus=0,awdlScanNotifications=0,awdlScanUidMismatches=0;
+    void awdlScanPublish();
+    CTimeout *awdlRescanTimer=nullptr;
+    uint64_t awdlScanStarted=0;
+    int awdlRescanGeneration=-1;
+    bool awdlScanAdmission=false, awdlInScanCompletion=false;
+    IOReturn awdlListenerContextRequest(unsigned action=1);
+    void awdlListenerContextPublish();
+    void awdlCoexistResourceInvalidate();
+    ItlP2p::CoexistenceObserver::Token awdlCoexistResourceBegin(const iwm_host_cmd *,uint32_t=ItlP2p::Invalid,uint32_t=ItlP2p::Invalid);
+    void awdlCoexistResourceAck(const iwm_rx_packet *,size_t);
+    ItlP2p::CoexistenceObserver::ImageStamp awdlCoexistImageStopped(uint32_t);
+    void awdlCoexistImageReady(ItlP2p::CoexistenceObserver::ImageStamp);
+    void awdlCoexistResourceFinish(const ItlP2p::CoexistenceObserver::Token &,const iwm_host_cmd *,int);
+#endif
     void awdlIbssFirmwareFault(uint32_t,ItlIbss::FaultRead,const ItlIbss::FaultSnapshot &);
     int tsleep_nsec(void *,int,const char *,int);
     void wakeupOn(void *);
@@ -207,6 +282,7 @@ public:
     void awdlIbssExperimentTimerStop();
     static void awdlIbssExperimentTimerAction(OSObject *,IOTimerEventSource *);
     friend struct ItlIbssExclusiveTransport;
+    friend struct ItlListenerContextTransport;
     int awdlIbssExclusiveBegin(uint64_t);
     int awdlIbssExclusiveEnd();
     int awdlIbssExclusivePoll();
@@ -386,6 +462,7 @@ public:
     int    iwm_write_mem32(struct iwm_softc *, uint32_t, uint32_t);
     int    iwm_poll_bit(struct iwm_softc *, int, uint32_t, uint32_t, int);
     int    iwm_nic_lock(struct iwm_softc *);
+    int    iwm_nic_lock(struct iwm_softc *, bool wait);
     void    iwm_nic_assert_locked(struct iwm_softc *);
     void    iwm_nic_unlock(struct iwm_softc *);
     void    iwm_set_bits_mask_prph(struct iwm_softc *, uint32_t, uint32_t,
@@ -597,6 +674,11 @@ public:
     struct iwm_scan_umac_chan_param *iwm_get_scan_req_umac_chan_param(struct iwm_softc *sc, struct iwm_scan_req_umac *req);
     void *iwm_get_scan_req_umac_data(struct iwm_softc *sc, struct iwm_scan_req_umac *req);
     int    iwm_umac_scan(struct iwm_softc *, int);
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    void   resumeSharedBackgroundScan();
+    unsigned sharedBackgroundScanDelay();
+    void   finishSharedBackgroundScan();
+#endif
     void    iwm_mcc_update(struct iwm_softc *, struct iwm_mcc_chub_notif *);
     uint8_t    iwm_ridx2rate(struct ieee80211_rateset *, int);
     void    iwm_ack_rates(struct iwm_softc *, struct iwm_node *, int *, int *);
@@ -636,7 +718,8 @@ public:
     void    iwm_fill_sf_command(struct iwm_softc *, struct iwm_sf_cfg_cmd *,
                                 struct ieee80211_node *);
     int    iwm_sf_config(struct iwm_softc *, int);
-    int    iwm_send_update_mcc_cmd(struct iwm_softc *, const char *);
+    enum class MccRequest { Current, BootCurrent, Bios, WifiNotice };
+    int    iwm_send_update_mcc_cmd(struct iwm_softc *, const char *, MccRequest = MccRequest::Current);
     int    iwm_send_soc_conf(struct iwm_softc *);
     int    iwm_send_temp_report_ths_cmd(struct iwm_softc *);
     void    iwm_tt_tx_backoff(struct iwm_softc *, uint32_t);
@@ -662,6 +745,7 @@ public:
     int    iwm_detect_duplicate(struct iwm_softc *, mbuf_t,
                struct iwm_rx_mpdu_desc *, struct ieee80211_rxinfo *);
     int    iwm_is_sn_less(uint16_t, uint16_t, uint16_t);
+    void   iwm_arm_reorder_timeout(struct iwm_reorder_buffer *);
     void   iwm_release_frames(struct iwm_softc *, struct ieee80211_node *,
                struct iwm_rxba_data *, struct iwm_reorder_buffer *, uint16_t,
                struct mbuf_list *);

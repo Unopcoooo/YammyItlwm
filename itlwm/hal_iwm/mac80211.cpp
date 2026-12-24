@@ -120,6 +120,9 @@
  */
 
 #include "ItlIwm.hpp"
+#ifdef AIRPORT_WCL
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
+#endif
 #include <net/ethernet.h>
 #include <IOKit/IOCommandGate.h>
 #include <net80211/ieee80211_priv.h>
@@ -217,6 +220,9 @@ iwm_init_channel_map(struct iwm_softc *sc, const uint16_t * const nvm_ch_flags,
     int is_5ghz;
     int flags, hw_value;
     
+#ifdef AIRPORT_WCL
+    awdlNvmActive={};awdlNvmUpper={};
+#endif
     for (ch_idx = 0; ch_idx < nchan; ch_idx++) {
         ch_flags = le16_to_cpup(nvm_ch_flags + ch_idx);
         
@@ -229,6 +235,8 @@ iwm_init_channel_map(struct iwm_softc *sc, const uint16_t * const nvm_ch_flags,
         if(awdlProbeCounters) {
             using D=ItlIbss::ExperimentObservation;auto &d=awdlProbeCounters->ibss;
             const unsigned number=nvm_channels[ch_idx];
+            awdlNvmActive.set(number,(ch_flags&0xb)==0xb && !(ch_flags&0x90));
+            awdlNvmUpper.set(number,ch_flags==0x74b);
             if(number==6)d.set(D::NvmFlags6,ch_flags);
             if(number==44)d.set(D::NvmFlags44,ch_flags);
             if(number==149)d.set(D::NvmFlags149,ch_flags);
@@ -524,7 +532,6 @@ iwm_setup_vht_rates(struct iwm_softc *sc)
     ic->ic_vht_sup_mcs[1] = 0x03FF;         /* MCS 0-9 */
 }
 
-#define IWM_MAX_RX_BA_SESSIONS 16
 
 int ItlIwm::
 iwm_sta_rx_agg(struct iwm_softc *sc, struct ieee80211_node *ni, uint8_t tid,
@@ -946,7 +953,13 @@ out:
 #include "../awdl/IbssIwmRuntime.hpp"
 #include "../awdl/IbssLifecycleTraceRuntime.hpp"
 #include "../awdl/ResourceTraceRuntime.hpp"
+#include "../awdl/CoexistenceObservationRuntime.hpp"
+#include "../awdl/CoexistenceImageRuntime.hpp"
 #include "../awdl/IbssExclusiveRuntime.hpp"
+#include "../awdl/SharedMacRuntime.hpp"
+#include "../awdl/ListenerContextRuntime.hpp"
+#include "../awdl/MccChannelProfile.hpp"
+#include "../awdl/SharedNativeRuntime.hpp"
 #include "../awdl/IbssProfileRuntime.hpp"
 #include "../awdl/IbssTxRuntime.hpp"
 #include "../awdl/IbssPeerRuntime.hpp"
@@ -981,6 +994,9 @@ static bool feedNativeAwdlPeer(mbuf_t frame, size_t length, int channel, int rss
     if (!interface || !frame || length <= 24)
         return false;
     const auto bytes = static_cast<const uint8_t *>(mbuf_data(frame));
+    const size_t headerLength = ItlAwdl::actionHeaderLength(bytes[1]);
+    if (length <= headerLength)
+        return false;
     uint8_t header[72] = {};
     memcpy(header, bytes + 10, 6);
     const uint32_t channelInfo[] = {
@@ -993,7 +1009,7 @@ static bool feedNativeAwdlPeer(mbuf_t frame, size_t length, int channel, int rss
     // The native action-frame path expects the AWDL body after the 802.11
     // header; otherwise isValidAF checks the frame-control bytes as the OUI.
     mbuf_t body = nullptr;
-    if (mbuf_copym(frame, 24, length - 24, MBUF_DONTWAIT, &body) || !body)
+    if (mbuf_copym(frame, headerLength, length - headerLength, MBUF_DONTWAIT, &body) || !body)
         return false;
     ItlNativeAwdlBpfInput(interface, body, 12, header, sizeof(header));
     mbuf_freem(body);
@@ -1037,6 +1053,7 @@ void ItlIwm::observeAwdlFrame(mbuf_t frame, int channel, uint32_t receiveGp2, in
     if(awdlListenerActive()&&awdlIbssExclusive.ownsRadio&&awdlProbeCounters->ibss.captures(uint32_t(com.sc_generation),itlAwdlRocNowNs())){
         bool verified=false;length=ItlAwdl::observerFrameLength(bytes,length,true,verified);
     }
+    length = ItlAwdl::nativeMifLength(bytes, length);
     ItlAwdl::Summary summary;
     const auto result = ItlAwdl::inspect(bytes, length, summary);
     switch (result) {
@@ -1046,8 +1063,10 @@ void ItlIwm::observeAwdlFrame(mbuf_t frame, int channel, uint32_t receiveGp2, in
         case ItlAwdl::Result::Unsupported: awdlProbeCounters->add(Counters::UnsupportedAction); return;
         case ItlAwdl::Result::NotAwdl: awdlProbeCounters->add(Counters::OtherAction); return;
     }
-    awdlProbeCounters->add(feedNativeAwdlPeer(frame, length, channel, receiveRssi) ?
-        Counters::NativePeerFeedOk : Counters::NativePeerFeedFail);
+    // Keep synchronization PSFs in the radio model; native service state comes from MIFs.
+    if (!awdlSharedNative.active || summary.subtype != 0)
+        awdlProbeCounters->add(feedNativeAwdlPeer(frame, length, channel, receiveRssi) ?
+            Counters::NativePeerFeedOk : Counters::NativePeerFeedFail);
     const auto ic = &com.sc_ic;
     if (withinRoc) { awdlProbeCounters->add(Counters::RocAwdlFramesOnChannel);++awdlRocAwdlFrames; }
     awdlProbeCounters->add(ic->ic_state == IEEE80211_S_RUN ? Counters::AwdlDuringRun : Counters::AwdlOutsideRun);
@@ -1247,6 +1266,47 @@ iwm_rx_frame(struct iwm_softc *sc, mbuf_t m, int chanidx,
     }
 #endif
     wh = mtod(m, struct ieee80211_frame *);
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    if(awdlSharedNative.homeBeacon.intervalTu && awdlSharedNative.active &&
+       awdlSharedNative.ticket.generation==uint32_t(sc->sc_generation) && getMainWorkLoop()->inGate() &&
+       mbuf_len(m)>=sizeof(*wh)+12 && wh->i_fc[0]==IEEE80211_FC0_SUBTYPE_BEACON &&
+       ic->ic_state==IEEE80211_S_RUN && ic->ic_bss && ic->ic_bss->ni_chan &&
+       ic->ic_bss->ni_chan!=IEEE80211_CHAN_ANYC && rxi->rxi_chan &&
+       rxi->rxi_chan==ieee80211_chan2ieee(ic,ic->ic_bss->ni_chan) &&
+       IEEE80211_ADDR_EQ(wh->i_addr2,ic->ic_bss->ni_bssid) &&
+       IEEE80211_ADDR_EQ(wh->i_addr3,ic->ic_bss->ni_bssid) &&
+       IEEE80211_ADDR_EQ(wh->i_addr1,etherbroadcastaddr))
+        awdlSharedNative.homeBeacon.heard();
+    // An off-channel teardown must not change the associated station state.
+    const auto fc=wh->i_fc[0];
+    if(sc->sc_mqrx_supported && ic->ic_state==IEEE80211_S_RUN && ic->ic_opmode==IEEE80211_M_STA &&
+       (fc==IEEE80211_FC0_SUBTYPE_DEAUTH || fc==IEEE80211_FC0_SUBTYPE_DISASSOC) &&
+       mbuf_len(m)>=sizeof(*wh)+2 && ic->ic_bss &&
+       IEEE80211_ADDR_EQ(wh->i_addr2,ic->ic_bss->ni_bssid) &&
+       IEEE80211_ADDR_EQ(wh->i_addr3,ic->ic_bss->ni_bssid) &&
+       (IEEE80211_IS_MULTICAST(wh->i_addr1) || IEEE80211_ADDR_EQ(wh->i_addr1,ic->ic_myaddr))){
+        const auto node=reinterpret_cast<const iwm_node*>(ic->ic_bss);
+        const auto phy=node->in_phyctxt;
+        const auto home=phy && phy->channel && phy->channel==ic->ic_bss->ni_chan?
+            ieee80211_chan2ieee(ic,phy->channel):0;
+        const unsigned rx=rxi->rxi_chan;
+        const bool offChannel=home && home<=IEEE80211_CHAN_MAX && rx && rx<=IEEE80211_CHAN_MAX &&
+            ic->ic_channels[rx].ic_freq && rx!=home;
+        const auto body=reinterpret_cast<const uint8_t*>(wh+1);
+        const bool protectedFrame=wh->i_fc[1]&IEEE80211_FC1_PROTECTED;
+        const unsigned reason=protectedFrame?0:unsigned(body[0])|(unsigned(body[1])<<8);
+        if(auto controller=getController()){
+            // Keep the RX evidence after the notification causes station/AWDL teardown.
+            uint64_t evidence[]={itlAwdlRocNowNs(),uint32_t(sc->sc_generation),dmaEpoch,
+                device_timestamp,fc,reason,protectedFrame,rx,home,uint32_t(sc->sc_flags),offChannel};
+            controller->setProperty("ItlStationTeardownRx",evidence,sizeof(evidence));
+        }
+        IOLog("itlwm: sta teardown subtype=0x%x reason=%u protected=%u rx=%u home=%u scan=0x%x gp2=%u dropped=%u\n",
+            unsigned(fc),reason,unsigned(protectedFrame),rx,home,
+            unsigned(sc->sc_flags&(IWM_FLAG_SCANNING|IWM_FLAG_BGSCAN)),device_timestamp,unsigned(offChannel));
+        if(offChannel){++ic->ic_stats.is_rx_wrongbss;mbuf_freem(m);return;}
+    }
+#endif
     ni = ieee80211_find_rxnode(ic, wh);
     if ((rxi->rxi_flags & IEEE80211_RXI_HWDEC) &&
         iwm_ccmp_decap(sc, m, ni, rxi) != 0) {
@@ -1500,6 +1560,9 @@ iwm_rx_tx_ba_notif(struct iwm_softc *sc, struct iwm_rx_packet *pkt, struct iwm_r
 {
     struct ieee80211_tx_ba *ba;
     struct ieee80211com *ic = &sc->sc_ic;
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    if (awdlPeerBlockAck(pkt)) return;
+#endif
     struct iwm_ba_notif *ba_notif = (struct iwm_ba_notif *)pkt->data;
     struct iwm_tx_ring *ring;
     uint16_t ssn;
@@ -1830,6 +1893,9 @@ iwm_rx_tx_cmd(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
     // Exclusive unicast queues must never reach ordinary STA/A-MPDU cleanup.
     if (awdlIbssPeerTxComplete(unsigned(qid),unsigned(idx),pkt->data,len)) return;
 #endif
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    if(awdlSharedManagementResponse(pkt))return;
+#endif
     /* Sanity checks. */
     if (sizeof(*tx_resp) > len)
         return;
@@ -1905,8 +1971,44 @@ iwm_rx_bmiss(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
     //        bus_dmamap_sync(sc->sc_dmat, data->map, sizeof(*pkt),
     //            sizeof(*mbn), BUS_DMASYNC_POSTREAD);
     
+    if (!ic->ic_bss || iwm_rx_packet_len(pkt) < sizeof(pkt->hdr) + sizeof(*mbn))
+        return;
+    const auto station = reinterpret_cast<const iwm_node *>(ic->ic_bss);
+    if (le32toh(mbn->mac_id) != station->in_id)
+        return;
     missed = le32toh(mbn->consec_missed_beacons_since_last_rx);
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    auto &native = awdlSharedNative;
+    if (missed && native.active && native.systemManaged && !native.stopping &&
+        native.ticket.generation == uint32_t(sc->sc_generation) && getMainWorkLoop()->inGate() &&
+        station->in_phyctxt && station->in_phyctxt->channel == ic->ic_bss->ni_chan &&
+        ic->ic_bss->ni_chan && ic->ic_bss->ni_chan != IEEE80211_CHAN_ANYC &&
+        native.radioChannel != ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan)) {
+        const auto reportNs = itlAwdlRocNowNs();
+        if (missed > ic->ic_bmissthres && !ic->ic_mgt_timer)
+            native.homeBeacon.repeatProbe(reportNs, ic->ic_bss->ni_intval);
+        native.homeBeacon.loss(missed, ic->ic_bmissthres, le32toh(mbn->num_expected_beacons),
+                               le32toh(mbn->num_recvd_beacons), ic->ic_bss->ni_intval,
+                               reportNs, ic->ic_mgt_timer != 0);
+    }
+#endif
     if (missed > ic->ic_bmissthres && ic->ic_mgt_timer == 0) {
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+        IOLog("itlwm: station beacon probe generation=%u missed=%u flags=0x%x\n",
+              unsigned(sc->sc_generation), missed, unsigned(sc->sc_flags));
+#endif
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+        if (auto *root = getController()) {
+            uint64_t evidence[] = {itlAwdlRocNowNs(), uint32_t(sc->sc_generation), missed,
+                                         uint32_t(sc->sc_flags), uint32_t(ic->ic_flags),
+                                         le32toh(mbn->num_expected_beacons), le32toh(mbn->num_recvd_beacons),
+                                         ic->ic_bss->ni_intval, uint32_t(ic->ic_bmissthres),
+                                         le32toh(mbn->consec_missed_beacons), iwm_rx_packet_len(pkt),
+                                         native.homeBeacon.confirmRecovery, native.homeBeacon.beacons,
+                                         native.homeBeacon.timeouts};
+            root->setProperty("ItlStationBeaconProbe", evidence, sizeof(evidence));
+        }
+#endif
         if (ic->ic_if.if_flags & IFF_DEBUG)
             XYLog("%s: receiving no beacons from %s; checking if "
                   "this AP is still responding to probe requests\n",
@@ -2086,6 +2188,10 @@ iwm_tx(struct iwm_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
         mbuf_freem(m);
         return ENXIO;
     }
+#endif
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    ItlP2p::ListenerStationLease::QueueWriter listenerTxLane(awdlListenerStation,qid==2);
+    if(!listenerTxLane){mbuf_freem(m);return EBUSY;}
 #endif
     ring = &sc->txq[qid];
 #ifdef AIRPORT_VTD
@@ -2742,6 +2848,7 @@ rm_mac_ctxt:
 int ItlIwm::
 iwm_deauth(struct iwm_softc *sc)
 {
+    const int transitionGeneration = sc->sc_generation;
     XYLog("%s\n", __FUNCTION__);
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwm_node *in = (struct iwm_node *)ic->ic_bss;
@@ -2750,9 +2857,11 @@ iwm_deauth(struct iwm_softc *sc)
     splassert(IPL_NET);
     
     iwm_unprotect_session(sc, in);
+    if (transitionGeneration != sc->sc_generation) return ENXIO;
     
     if (sc->sc_flags & IWM_FLAG_STA_ACTIVE) {
         err = iwm_rm_sta_cmd(sc, in);
+        if (transitionGeneration != sc->sc_generation) return ENXIO;
         if (err) {
             XYLog("%s: could not remove STA (error %d)\n",
                   DEVNAME(sc), err);
@@ -2776,6 +2885,7 @@ iwm_deauth(struct iwm_softc *sc)
     }
     
     err = iwm_flush_tx_path(sc, tfd_queue_msk);
+    if (transitionGeneration != sc->sc_generation) return ENXIO;
     if (err) {
         XYLog("%s: could not flush Tx path (error %d)\n",
               DEVNAME(sc), err);
@@ -2784,6 +2894,7 @@ iwm_deauth(struct iwm_softc *sc)
     
     if (sc->sc_flags & IWM_FLAG_BINDING_ACTIVE) {
         err = iwm_binding_cmd(sc, in, IWM_FW_CTXT_ACTION_REMOVE);
+        if (transitionGeneration != sc->sc_generation) return ENXIO;
         if (err) {
             XYLog("%s: could not remove binding (error %d)\n",
                   DEVNAME(sc), err);
@@ -2794,6 +2905,7 @@ iwm_deauth(struct iwm_softc *sc)
     
     if (sc->sc_flags & IWM_FLAG_MAC_ACTIVE) {
         err = iwm_mac_ctxt_cmd(sc, in, IWM_FW_CTXT_ACTION_REMOVE, 0);
+        if (transitionGeneration != sc->sc_generation) return ENXIO;
         if (err) {
             XYLog("%s: could not remove MAC context (error %d)\n",
                   DEVNAME(sc), err);
@@ -2962,6 +3074,7 @@ iwm_run(struct iwm_softc *sc)
 int ItlIwm::
 iwm_run_stop(struct iwm_softc *sc)
 {
+    const int transitionGeneration = sc->sc_generation;
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwm_node *in = (struct iwm_node *)ic->ic_bss;
     int err, i, tid;
@@ -2982,6 +3095,7 @@ iwm_run_stop(struct iwm_softc *sc)
         if (rxba->baid == IWM_RX_REORDER_DATA_INVALID_BAID)
             continue;
         iwm_sta_rx_agg(sc, &in->in_ni, rxba->tid, 0, 0, 0, 0);
+        if (transitionGeneration != sc->sc_generation) return ENXIO;
         iwm_clear_reorder_buffer(sc, rxba);
         if (sc->sc_rx_ba_sessions > 0)
             sc->sc_rx_ba_sessions--;
@@ -2992,6 +3106,7 @@ iwm_run_stop(struct iwm_softc *sc)
         if ((sc->agg_queue_mask & (1 << qid)) == 0)
             continue;
         err = iwm_sta_tx_agg(sc, &in->in_ni, tid, 0, 0, 0);
+        if (transitionGeneration != sc->sc_generation) return ENXIO;
         if (err)
             return err;
         iwm_ampdu_txq_advance(sc, ring, -1);
@@ -3005,13 +3120,16 @@ iwm_run_stop(struct iwm_softc *sc)
         iwm_led_blink_stop(sc);
     
     err = iwm_sf_config(sc, IWM_SF_INIT_OFF);
+    if (transitionGeneration != sc->sc_generation) return ENXIO;
     if (err)
         return err;
     
     iwm_disable_beacon_filter(sc);
+    if (transitionGeneration != sc->sc_generation) return ENXIO;
     
     if (!isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_DYNAMIC_QUOTA)) {
         err = iwm_update_quotas(sc, in, 0);
+        if (transitionGeneration != sc->sc_generation) return ENXIO;
         if (err) {
             XYLog("%s: could not update quotas (error %d)\n",
                   DEVNAME(sc), err);
@@ -3021,6 +3139,7 @@ iwm_run_stop(struct iwm_softc *sc)
     
     /* Mark station as disassociated. */
     err = iwm_mac_ctxt_cmd(sc, in, IWM_FW_CTXT_ACTION_MODIFY, 0);
+    if (transitionGeneration != sc->sc_generation) return ENXIO;
     if (err) {
         XYLog("%s: failed to update MAC\n", DEVNAME(sc));
         return err;
@@ -3434,14 +3553,34 @@ iwm_newstate_task(void *psc)
     ItlIwm *that = container_of(sc, ItlIwm, com);
     struct ieee80211com *ic = &sc->sc_ic;
 #ifdef AIRPORT_WCL
+    // iwmns is independent of systq. A private-address restart can finish
+    // while a transition sleeps, including while it waits for the main gate.
+    const int transitionGeneration = sc->sc_generation;
+    if (sc->sc_ic.ic_wcl_mac_reconfig && !(sc->sc_ic.ic_if.if_flags & IFF_RUNNING))
+        return;
     ItlIbss::OrdinaryPermit ordinaryPermit(that->awdlIbssExclusive);
     if (!ordinaryPermit) return;
+#endif
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    if ((ic->ic_state == IEEE80211_S_RUN && sc->ns_nstate != IEEE80211_S_RUN) ||
+        (ic->ic_state == IEEE80211_S_SCAN && sc->ns_nstate == IEEE80211_S_AUTH)) {
+        const int generation = sc->sc_generation;
+        that->awdlYieldToStationTransition();
+        if (generation != sc->sc_generation)
+            return;
+    }
 #endif
     enum ieee80211_state nstate = sc->ns_nstate;
     enum ieee80211_state ostate = ic->ic_state;
     int arg = sc->ns_arg;
     int err = 0, s = splnet();
     
+#ifdef AIRPORT_WCL
+    if (transitionGeneration != sc->sc_generation) {
+        splx(s);
+        return;
+    }
+#endif
     if (sc->sc_flags & IWM_FLAG_SHUTDOWN) {
         /* iwm_stop() is waiting for us. */
         //            refcnt_rele_wake(&sc->task_refs);
@@ -3472,7 +3611,10 @@ iwm_newstate_task(void *psc)
             case IEEE80211_S_ASSOC:
             case IEEE80211_S_AUTH:
                 if (nstate <= IEEE80211_S_AUTH) {
-                    err = that->iwm_deauth(sc);
+#ifdef AIRPORT_WCL
+                if (transitionGeneration != sc->sc_generation) goto out;
+#endif
+                err = that->iwm_deauth(sc);
                     if (err)
                         goto out;
                 }
@@ -3504,6 +3646,38 @@ iwm_newstate_task(void *psc)
             return;
             
         case IEEE80211_S_AUTH:
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+            // Process a scan notice in the firmware command gate before STA auth.
+            if (ostate == IEEE80211_S_SCAN && sc->sc_wifi_mcc_notice) {
+                const auto result = that->getMainCommandGate()->runAction(
+                    [](OSObject *, void *owner, void *softc, void *originalArg, void *) -> IOReturn {
+                        auto self = static_cast<ItlIwm *>(owner);
+                        auto station = static_cast<iwm_softc *>(softc);
+                        const int arg = *static_cast<const int *>(originalArg);
+                        const auto current = [&] {
+                            return station->sc_ic.ic_state == IEEE80211_S_SCAN &&
+                                station->ns_nstate == IEEE80211_S_AUTH && station->ns_arg == arg &&
+                                !(station->sc_flags & IWM_FLAG_SHUTDOWN) && !self->dmaDetaching;
+                        };
+                        if (!current()) return kIOReturnNotReady;
+                        if ((station->sc_flags & IWM_FLAG_SCANNING) ||
+                            station->sc_wifi_mcc_generation != station->sc_generation ||
+                            !ItlIbss::mccCountryIsAlpha(station->sc_wifi_mcc_notice) ||
+                            self->awdlSharedMacResources.protectedResources()) return kIOReturnSuccess;
+                        const auto generation = station->sc_generation;
+                        const auto epoch = self->dmaEpoch;
+                        const auto err = self->iwm_send_update_mcc_cmd(station, "ZZ", MccRequest::WifiNotice);
+                        if (generation != station->sc_generation || epoch != self->dmaEpoch)
+                            return kIOReturnNotReady;
+                        self->getController()->setProperty("IWMMccWifiResult", uint32_t(err), 32);
+                        return current() ? kIOReturnSuccess : kIOReturnNotReady;
+                    }, that, sc, &arg);
+                if (result != kIOReturnSuccess) {
+                    splx(s);
+                    return;
+                }
+            }
+#endif
             err = that->iwm_auth(sc);
             break;
             
@@ -3516,10 +3690,21 @@ iwm_newstate_task(void *psc)
     }
     
 out:
+#ifdef AIRPORT_WCL
+    // Neither publish an obsolete state nor schedule a reset of its successor.
+    if (transitionGeneration != sc->sc_generation) {
+        that->awdlIbssLifecycleSource(ItlIbss::LifeCode::StaleTransition, uint32_t(transitionGeneration));
+        splx(s);
+        return;
+    }
+#endif
     if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) == 0) {
-        if (err)
+        if (err) {
+#ifdef AIRPORT_WCL
+            that->awdlIbssLifecycleSource(ItlIbss::LifeCode::StateTransitionError, uint32_t(err));
+#endif
             task_add(systq, &sc->init_task);
-        else
+        } else
             sc->sc_newstate(ic, nstate, arg);
     }
     //        refcnt_rele_wake(&sc->task_refs);
@@ -3550,6 +3735,13 @@ iwm_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
         return 0;
     
     if (ic->ic_state == IEEE80211_S_RUN) {
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+        if (nstate != IEEE80211_S_RUN)
+            IOLog("itlwm: station leave RUN generation=%u next=%d arg=%d reason=%u timer=%u flags=0x%x\n",
+                  unsigned(sc->sc_generation), int(nstate), arg,
+                  unsigned(ic->ic_deauth_reason), unsigned(ic->ic_mgt_timer),
+                  unsigned(sc->sc_flags));
+#endif
 #ifdef AIRPORT_WCL
         that->awdlRocCancel();
 #endif
@@ -3567,6 +3759,30 @@ iwm_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
         that->iwm_del_task(sc, systq, &sc->chan_ctxt_task);
     }
     
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    // Only pace the automatic SCAN -> SCAN requested inside firmware completion.
+    if (that->getMainWorkLoop()->inGate() && that->awdlInScanCompletion &&
+        (that->awdlScanAdmission || that->awdlSharedNative.active) &&
+        nstate == IEEE80211_S_SCAN && sc->ns_nstate == nstate && ic->ic_state == nstate &&
+        !ic->ic_wcl_scan_requested && !ic->ic_wcl_join_requested && that->awdlScanStarted && that->awdlRescanTimer) {
+        uint64_t now, elapsed;
+        clock_get_uptime(&now);
+        absolutetime_to_nanoseconds(now - that->awdlScanStarted, &elapsed);
+        // Give AWDL the airtime just consumed by this full-band scan.
+        const uint64_t ms = elapsed / 1000000;
+        if (ms && ms <= UINT32_MAX / 2) {
+            that->awdlRescanGeneration=sc->sc_generation;
+            if (timeout_add_msec(&that->awdlRescanTimer, int(ms))) return 0;
+        }
+    }
+    if (that->awdlRescanTimer) timeout_del(&that->awdlRescanTimer);
+    if(that->awdlScanPlan.background){
+        if(nstate!=IEEE80211_S_RUN){
+            if(!that->awdlScanPlan.submitted)that->finishSharedBackgroundScan();
+            else that->awdlScanPlan.clear(); // Firmware still owns the in-flight UID.
+        }
+    }else if(nstate!=IEEE80211_S_SCAN)that->awdlScanPlan.clear();
+#endif
     sc->ns_nstate = nstate;
     sc->ns_arg = arg;
     
@@ -3591,7 +3807,37 @@ iwm_endscan(struct iwm_softc *sc)
         return;
     
     sc->sc_flags &= ~(IWM_FLAG_SCANNING | IWM_FLAG_BGSCAN);
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    if(awdlScanPlan.active){
+        auto &plan=awdlScanPlan;
+        const bool completed=plan.complete(awdlScanUid);
+        awdlScanPublish();
+        const bool same=plan.matches(uint32_t(sc->sc_generation),ic->ic_wcl_scan_requested,
+            ic->ic_wcl_scan_active,ic->ic_wcl_scan_restricted,ic->ic_wcl_scan_ssid_length,
+            ic->ic_wcl_scan_ssid,ic->ic_wcl_scan_channels);
+        if(completed && same && plan.waiting && awdlRescanTimer){
+            // Reuse the validated 128-TU receive visit between scan channels.
+            awdlRescanGeneration=sc->sc_generation;
+            const unsigned ms=(ItlP2p::ListenerTimeEvent::ReceiveDurationTu*1024u+999u)/1000u;
+            getMainCommandGate()->commandWakeup(&awdlScanAdmission,false);
+            getMainCommandGate()->commandWakeup(&awdlListenerContextTrace.control,false);
+            if(timeout_add_msec(&awdlRescanTimer,int(ms))){
+                if(ic->ic_event_handler)ic->ic_event_handler(ic,IEEE80211_EVT_SCAN_PROGRESS,nullptr);
+                return;
+            }
+        }
+        if((!completed || (same && plan.waiting)) && ic->ic_event_handler)
+            ic->ic_event_handler(ic,IEEE80211_EVT_SCAN_FAILED,nullptr);
+        plan.clear();
+    }
+    awdlScanPublish();
+    awdlInScanCompletion=true;
+    getMainCommandGate()->commandWakeup(&awdlScanAdmission,false);
+#endif
     ieee80211_end_scan(&ic->ic_if);
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    awdlInScanCompletion=false;
+#endif
 }
 
 /*
@@ -3726,12 +3972,83 @@ iwm_sf_config(struct iwm_softc *sc, int new_state)
     return err;
 }
 
+#ifdef AIRPORT_WCL
+static IOReturn iwm_bios_mcc(IOACPIPlatformDevice *device, uint16_t &country)
+{
+    country = 0;
+    if (!device) return kIOReturnNotFound;
+    OSObject *result = nullptr;
+    auto status = device->evaluateObject("WRDD", &result);
+    if (status == kIOReturnSuccess) {
+        status = kIOReturnUnsupported;
+        const auto root = result ? static_cast<OSArray *>(result->metaCast("OSArray")) : nullptr;
+        const auto revision = root ? OSDynamicCast(OSNumber, root->getObject(0)) : nullptr;
+        if (revision && revision->unsigned64BitValue() == 0) {
+            for (unsigned i = 1; i < root->getCount(); ++i) {
+                const auto entry = root->getObject(i);
+                const auto wifi = entry ? static_cast<OSArray *>(entry->metaCast("OSArray")) : nullptr;
+                if (!wifi || wifi->getCount() != 2) continue;
+                const auto domain = OSDynamicCast(OSNumber, wifi->getObject(0));
+                if (!domain || domain->unsigned64BitValue() != 7) continue;
+                const auto value = OSDynamicCast(OSNumber, wifi->getObject(1));
+                if (value && ItlIbss::mccCountryIsAlpha(value->unsigned64BitValue())) {
+                    country = uint16_t(value->unsigned64BitValue());
+                    status = kIOReturnSuccess;
+                }
+                break;
+            }
+        }
+    }
+    if (result) result->release();
+    return status;
+}
+
+// Intel wireless _DSM, revision zero. Linux accepts both AML integers and LE buffers.
+static IOReturn iwm_regulatory_dsm(IOACPIPlatformDevice *device, unsigned function,
+                                   unsigned width, uint32_t &value)
+{
+    static const uint8_t guid[] = {0xbf,0x02,0x12,0xf2,0x78,0x8f,0xc6,0x4d,
+                                   0xa5,0xb3,0x1f,0x73,0x8e,0x28,0x5a,0xde};
+    value = 0;
+    if (!device)
+        return kIOReturnNotFound;
+    OSObject *args[] = {OSData::withBytes(guid, sizeof(guid)), OSNumber::withNumber(0ULL, 32),
+                        OSNumber::withNumber(function, 32), OSArray::withCapacity(1)};
+    OSObject *result = nullptr;
+    IOReturn status = kIOReturnNoMemory;
+    if (args[0] && args[1] && args[2] && args[3])
+        status = device->evaluateObject("_DSM", &result, args, 4);
+    for (auto arg : args)
+        if (arg) arg->release();
+    if (status == kIOReturnSuccess) {
+        if (auto number = OSDynamicCast(OSNumber, result))
+            value = number->unsigned32BitValue();
+        else if (auto data = OSDynamicCast(OSData, result)) {
+            auto bytes = static_cast<const uint8_t *>(data->getBytesNoCopy());
+            for (unsigned i = 0; i < width && i < data->getLength(); ++i)
+                value |= uint32_t(bytes[i]) << (8 * i);
+        } else
+            status = kIOReturnBadArgument;
+    }
+    if (result) result->release();
+    return status;
+}
+#endif
+
 int ItlIwm::
 iwm_init_hw(struct iwm_softc *sc)
 {
     XYLog("%s\n", __FUNCTION__);
     struct ieee80211com *ic = &sc->sc_ic;
     int err, i, ac, qid;
+#ifdef AIRPORT_WCL
+    uint32_t lariBitmap = 0;
+    bool lariSupported = false;
+#endif
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    const uint32_t imageGeneration=uint32_t(sc->sc_generation);
+    ItlP2p::CoexistenceObserver::ImageStamp imageStamp;
+#endif
     
     err = awdlIbssInitStep(196609,[&]{return iwm_preinit(sc);});
     if (err)
@@ -3749,18 +4066,67 @@ iwm_init_hw(struct iwm_softc *sc)
     
     /* Should stop and start HW since INIT image just loaded. */
     iwm_stop_device(sc);
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    imageStamp=awdlCoexistImageStopped(imageGeneration);
+#endif
     err = awdlIbssInitStep(196612,[&]{return iwm_start_hw(sc);});
     if (err) {
         XYLog("%s: could not initialize hardware\n", DEVNAME(sc));
         return err;
     }
     
+#ifdef AIRPORT_WCL
+    sc->sc_wifi_mcc_notice = 0;
+    getController()->removeProperty("IWMMccFirstWifiNotice");
+    getController()->removeProperty("IWMMccFirstCountryNotice");
+#endif
     /* Restart, this time with the regular firmware */
     err = awdlIbssInitStep(196613,[&]{return iwm_load_ucode_wait_alive(sc, IWM_UCODE_TYPE_REGULAR);});
     if (err) {
         XYLog("%s: could not load firmware\n", DEVNAME(sc));
         goto err;
     }
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    awdlCoexistImageReady(imageStamp);
+#endif
+#ifdef AIRPORT_WCL
+    lariSupported = sc->sc_device_family == IWM_DEVICE_FAMILY_9000 &&
+                               isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_CHINA_22_REG_SUPPORT);
+    if (lariSupported) {
+        auto entry = sc->sc_pcitag->getProperty("acpi-device");
+        auto device = entry && entry->metaCast("IOACPIPlatformDevice") ?
+                      static_cast<IOACPIPlatformDevice *>(entry) : nullptr;
+        uint32_t china, srd, indonesia = 0;
+        uint32_t supported = 0;
+        const auto queryStatus = iwm_regulatory_dsm(device, 0, 4, supported);
+        // AML may return Buffer {0} for every call with an unknown UUID.
+        // An advertised function returning zero is an explicit platform setting.
+        auto readSetting = [&](unsigned function, unsigned width, uint32_t &value) {
+            const uint32_t required = 1U | (1U << function);
+            if (queryStatus == kIOReturnSuccess && (supported & required) != required) {
+                value = 0;
+                return IOReturn(kIOReturnUnsupported);
+            }
+            return iwm_regulatory_dsm(device, function, width, value);
+        };
+        auto chinaStatus = readSetting(4, 4, china);
+        auto srdStatus = readSetting(1, 1, srd);
+        // HR1/2 or JF1/2 have the additional Indonesia DSM in the Linux v1 bitmap.
+        unsigned rfType = (IWM_READ(sc, 0x09c) >> 12) & 0xfff;
+        if (rfType == 0x105 || rfType == 0x108 || rfType == 0x10a || rfType == 0x10c)
+            if (readSetting(2, 1, indonesia) == kIOReturnSuccess && indonesia == 1)
+                lariBitmap |= 1U << 3;
+        if (srdStatus == kIOReturnSuccess && (srd == 1 || srd == 2))
+            lariBitmap |= 1U << srd;
+        if (chinaStatus != kIOReturnSuccess || (china & (1U << 2)))
+            lariBitmap |= 1U << 7;
+        getController()->setProperty("IWMLariDSMQueryStatus", uint32_t(queryStatus), 32);
+        getController()->setProperty("IWMLariDSMFunctions", supported, 32);
+        getController()->setProperty("IWMLariChinaDSMStatus", uint32_t(chinaStatus), 32);
+        getController()->setProperty("IWMLariChinaDSMValue", china, 32);
+        getController()->setProperty("IWMLariBitmap", lariBitmap, 32);
+    }
+#endif
     
     if (!iwm_nic_lock(sc))
         return EBUSY;
@@ -3855,15 +4221,63 @@ iwm_init_hw(struct iwm_softc *sc)
         goto err;
     }
     
+#ifdef AIRPORT_WCL
+    if (lariSupported) {
+        const uint8_t version = iwm_lookup_cmd_ver(sc, IWM_REGULATORY_AND_NVM_GROUP, IWM_LARI_CONFIG_CHANGE);
+        const uint32_t wire = htole32(lariBitmap);
+        bool attempted = false;
+        int status = 0;
+        if (lariBitmap) {
+            if (version == IWM_FW_CMD_VER_UNKNOWN || version == 1) {
+                attempted = true;
+                status = iwm_send_cmd_pdu(sc, IWM_WIDE_ID(IWM_REGULATORY_AND_NVM_GROUP, IWM_LARI_CONFIG_CHANGE), 0, sizeof(wire), &wire);
+            } else
+                status = EOPNOTSUPP;
+        }
+        getController()->setProperty("IWMLariCommandAttempted", unsigned(attempted), 32);
+        getController()->setProperty("IWMLariCommandStatus", unsigned(status), 32);
+        getController()->setProperty("IWMLariGeneration", unsigned(sc->sc_generation), 32);
+    }
+#endif
     if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_LAR_SUPPORT)) {
-        err = awdlIbssInitStep(196625,[&]{return iwm_send_update_mcc_cmd(sc, "ZZ");});
+#ifdef AIRPORT_WCL
+        getController()->removeProperty("IWMMccBootReply");
+        getController()->removeProperty("IWMMccBiosReply");
+        getController()->removeProperty("IWMMccWifiReply");
+        getController()->removeProperty("IWMMccWifiRequest");
+        getController()->removeProperty("IWMMccWifiRequestContext");
+        getController()->removeProperty("IWMMccWifiResult");
+#endif
+        err = awdlIbssInitStep(196625,[&]{return iwm_send_update_mcc_cmd(sc, "ZZ", MccRequest::BootCurrent);});
         if (err) {
             XYLog("%s: could not init LAR (error %d)\n",
                   DEVNAME(sc), err);
             goto err;
         }
+#ifdef AIRPORT_WCL
+        if (sc->sc_device_family == IWM_DEVICE_FAMILY_9000 &&
+            (isset(sc->sc_ucode_api, IWM_UCODE_TLV_API_WIFI_MCC_UPDATE) ||
+             isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_LAR_MULTI_MCC))) {
+            auto entry = sc->sc_pcitag->getProperty("acpi-device");
+            auto device = entry ? static_cast<IOACPIPlatformDevice *>(entry->metaCast("IOACPIPlatformDevice")) : nullptr;
+            uint16_t country;
+            const auto status = iwm_bios_mcc(device, country);
+            int result = ENOENT;
+            const bool attempted = status == kIOReturnSuccess && ItlIbss::mccBiosCountryShouldSend(country);
+            if (attempted) {
+                const char alpha[] = {char(country >> 8), char(country), 0};
+                result = iwm_send_update_mcc_cmd(sc, alpha, MccRequest::Bios);
+            }
+            auto root = getController();
+            root->setProperty("IWMMccBiosAcpiStatus", uint32_t(status), 32);
+            root->setProperty("IWMMccBiosCountry", uint32_t(country), 32);
+            root->setProperty("IWMMccBiosAttempted", unsigned(attempted), 32);
+            root->setProperty("IWMMccBiosResult", uint32_t(result), 32);
+            root->setProperty("IWMMccBootGeneration", uint32_t(sc->sc_generation), 32);
+        }
+#endif
     }
-    
+
     if (isset(sc->sc_enabled_capa, IWM_UCODE_TLV_CAPA_UMAC_SCAN)) {
         err = awdlIbssInitStep(196626,[&]{return iwm_config_umac_scan(sc);});
         if (err) {
@@ -3936,6 +4350,9 @@ iwm_init(struct _ifnet *ifp)
     memset(sc->sc_tx_ba, 0, sizeof(sc->sc_tx_ba));
     
     generation = ++sc->sc_generation;
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    awdlCoexistResourceInvalidate();
+#endif
 #ifdef AIRPORT_WCL
     awdlIbssLifecycleSource(ItlIbss::LifeCode::InitAdvanced);
 #endif
@@ -4124,6 +4541,9 @@ iwm_stop(struct _ifnet *ifp)
     /* Reset soft state. */
     
     sc->sc_generation++;
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    awdlCoexistResourceInvalidate();
+#endif
 #ifdef AIRPORT_WCL
     awdlIbssLifecycleSource(ItlIbss::LifeCode::StopAdvanced);
 #endif
@@ -4168,7 +4588,11 @@ iwm_stop(struct _ifnet *ifp)
     
     sc->sc_newstate(ic, IEEE80211_S_INIT, -1);
     sc->ns_nstate = IEEE80211_S_INIT;
-    
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    timeout_del(&awdlRescanTimer);
+    awdlScanPlan.clear();awdlScanUid=0;
+    awdlScanStarted=0;
+#endif
     timeout_del(&sc->sc_calib_to); /* XXX refcount? */
     for (i = 0; i < nitems(sc->sc_rxba_data); i++) {
         struct iwm_rxba_data *rxba = &sc->sc_rxba_data[i];
@@ -4221,6 +4645,16 @@ iwm_watchdog(struct _ifnet *ifp)
         }
     }
     
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    const auto &ic = sc->sc_ic;
+    if (ic.ic_opmode == IEEE80211_M_STA && ic.ic_state == IEEE80211_S_RUN && ic.ic_mgt_timer == 1) {
+        if (auto *root = that->getController()) {
+            uint64_t evidence[] = {itlAwdlRocNowNs(), uint32_t(sc->sc_generation),
+                                         uint32_t(sc->sc_flags), uint32_t(ic.ic_flags)};
+            root->setProperty("ItlStationBeaconWatchdog", evidence, sizeof(evidence));
+        }
+    }
+#endif
     ieee80211_watchdog(ifp);
 }
 
@@ -4574,12 +5008,30 @@ iwm_notif_intr(struct iwm_softc *sc)
     
     hw = le16toh(sc->rxq.stat->closed_rb_num) & 0xfff;
     hw &= (count - 1);
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    staRxBatch={};
+    const auto originalCursor=sc->rxq.cur;
+#endif
     while (sc->rxq.cur != hw) {
         struct iwm_rx_data *data = &sc->rxq.data[sc->rxq.cur];
         iwm_rx_pkt(sc, data, &ml);
         ADVANCE_RXQ(sc);
     }
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    const auto batch=staRxBatch;
+    const auto beforeBsd=itlAwdlRocNowNs();
+    const auto bsdCount=ml_len(&ml);
+#endif
     if_input(&sc->sc_ic.ic_if, &ml);
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    const auto afterBsd=itlAwdlRocNowNs();
+    if (batch.count && (batch.maxDelta>=1000000u || afterBsd-batch.firstHost>=100000000ULL)) {
+        IOLog("itlwm: STA RX batch gen=%u cursor=%u..%u frames=%u bsd=%u gp2_first=%u gp2_span_us=%u host_span_us=%llu before_bsd_us=%llu bsd_us=%llu\n",
+              unsigned(sc->sc_generation), unsigned(originalCursor), unsigned(hw), batch.count, bsdCount,
+              batch.firstGp2, batch.maxDelta, (batch.lastHost-batch.firstHost)/1000ULL,
+              (beforeBsd-batch.firstHost)/1000ULL, (afterBsd-beforeBsd)/1000ULL);
+    }
+#endif
     /*
      * Tell the firmware what we have processed.
      * Seems like the hardware gets upset unless we align the write by 8??
@@ -4683,6 +5135,16 @@ iwm_intr(OSObject *arg, IOInterruptEventSource* sender, int count)
         XYLog("%s: fatal firmware error\n", DEVNAME(sc));
         if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) == 0)
             task_add(systq, &sc->init_task);
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+        // The interrupt runs under the same workloop gate as the predicate.
+        // Queue recovery first so the bounded retry can consume it exactly once.
+        if (sc->sc_ic.ic_wcl_mac_reconfig && sc->sc_uc_current == IWM_UCODE_TYPE_INIT &&
+            !(sc->sc_ic.ic_if.if_flags & IFF_RUNNING) && !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+            sc->sc_init_complete |= IWM_INIT_SW_ABORT;
+            that->awdlIbssLifecycleSource(ItlIbss::LifeCode::MacInitFault, sc->sc_init_complete);
+            that->getMainCommandGate()->commandWakeup(&sc->sc_init_complete, false);
+        }
+#endif
         rv = 1;
         goto out;
         
@@ -4803,6 +5265,16 @@ iwm_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
         XYLog("%s: fatal firmware error\n", DEVNAME(sc));
         if ((sc->sc_flags & IWM_FLAG_SHUTDOWN) == 0)
             task_add(systq, &sc->init_task);
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+        // The interrupt runs under the same workloop gate as the predicate.
+        // Queue recovery first so the bounded retry can consume it exactly once.
+        if (sc->sc_ic.ic_wcl_mac_reconfig && sc->sc_uc_current == IWM_UCODE_TYPE_INIT &&
+            !(sc->sc_ic.ic_if.if_flags & IFF_RUNNING) && !(sc->sc_flags & IWM_FLAG_SHUTDOWN)) {
+            sc->sc_init_complete |= IWM_INIT_SW_ABORT;
+            that->awdlIbssLifecycleSource(ItlIbss::LifeCode::MacInitFault, sc->sc_init_complete);
+            that->getMainCommandGate()->commandWakeup(&sc->sc_init_complete, false);
+        }
+#endif
         return 1;
     }
     
@@ -5310,6 +5782,9 @@ iwm_attach(struct iwm_softc *sc, struct pci_attach_args *pa)
     }
 
     for (txq_i = 0; txq_i < nitems(sc->txq); txq_i++) {
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+        if (txq_i == IWM_AWDL_PEER_QUEUE || txq_i == IWM_AWDL_AGG_QUEUE) continue;
+#endif
         err = iwm_alloc_tx_ring(sc, &sc->txq[txq_i], txq_i);
         if (err) {
             XYLog("%s: could not allocate TX ring %d\n",
@@ -5324,6 +5799,13 @@ iwm_attach(struct iwm_softc *sc, struct pci_attach_args *pa)
         goto fail4;
     }
     
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    for (int qid = IWM_AWDL_PEER_QUEUE; qid <= IWM_AWDL_AGG_QUEUE; ++qid) {
+        if (!iwm_alloc_tx_ring(sc, &sc->txq[qid], qid)) continue;
+        sc->txq[qid].desc = nullptr;
+        sc->txq[qid].cmd = nullptr;
+    }
+#endif
     taskq_init();
     sc->sc_nswq = taskq_create("iwmns", 1, IPL_NET, 0);
     if (sc->sc_nswq == NULL)
@@ -5391,6 +5873,38 @@ iwm_attach(struct iwm_softc *sc, struct pci_attach_args *pa)
     
 #if NBPFILTER > 0
     iwm_radiotap_attach(sc);
+#endif
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    timeout_set(&awdlRescanTimer, [](void *arg){
+        auto h=static_cast<ItlIwm *>(arg);
+        auto &sc=h->com;
+        if(h->awdlScanPlan.background){
+            h->resumeSharedBackgroundScan();return;
+        }
+        if (h->dmaDetaching || h->awdlRescanGeneration!=sc.sc_generation ||
+            sc.sc_ic.ic_state!=IEEE80211_S_SCAN || sc.ns_nstate!=IEEE80211_S_SCAN ||
+            (sc.sc_flags&(IWM_FLAG_SCANNING|IWM_FLAG_BGSCAN|IWM_FLAG_SHUTDOWN|IWM_FLAG_RFKILL|IWM_FLAG_HW_ERR))) return;
+        if(h->awdlScanPlan.waiting){
+            auto &p=h->awdlScanPlan;auto &ic=sc.sc_ic;
+            if(!p.matches(uint32_t(sc.sc_generation),ic.ic_wcl_scan_requested,ic.ic_wcl_scan_active,
+                ic.ic_wcl_scan_restricted,ic.ic_wcl_scan_ssid_length,ic.ic_wcl_scan_ssid,ic.ic_wcl_scan_channels)){
+                // Finish the predecessor, not the newly queued WCL request.
+                p.clear();h->awdlInScanCompletion=true;
+                ieee80211_end_scan(&ic.ic_if);h->awdlInScanCompletion=false;return;
+            }
+        }
+        const auto &control=h->awdlListenerContextTrace.control;
+        if (h->awdlScanAdmission && !h->awdlSharedNative.active && control.active) {
+            uint64_t uptime, now;
+            clock_get_uptime(&uptime);
+            absolutetime_to_nanoseconds(uptime,&now);
+            if (control.endNs>now) {
+                const auto ms=(control.endNs-now)/1000000+1;
+                if (ms<=INT_MAX && timeout_add_msec(&h->awdlRescanTimer,int(ms))) return;
+            }
+        }
+        h->iwm_newstate(&sc.sc_ic,IEEE80211_S_SCAN,-1);
+    },this);
 #endif
     timeout_set(&sc->sc_calib_to, iwm_calib_timeout, sc);
     timeout_set(&sc->sc_led_blink_to, iwm_led_blink_timeout, sc);
@@ -5511,12 +6025,25 @@ iwm_init_task(void *arg1)
     
     if (!fatal && (ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP) {
 #ifdef AIRPORT_WCL
+        const uint32_t firstAttempt = uint32_t(sc->sc_generation) + 1u;
         int error = that->iwm_init(ifp);
-        // One bounded retry for the observed cold-boot firmware DMA timeout.
-        // Respect a concurrent power-off/RF kill instead of bringing it back up.
-        if ((error == ETIMEDOUT || error == EWOULDBLOCK) && (ifp->if_flags & IFF_UP) &&
+        // A confirmed INIT SW_ERR cannot complete calibration. It shares the
+        // existing single retry budget, only in the original address change.
+        const bool macSwitch = sc->sc_ic.ic_wcl_mac_reconfig;
+        const bool ownFailure = uint32_t(sc->sc_generation) == firstAttempt;
+        const bool initFault = error == EIO && macSwitch && ownFailure &&
+            (sc->sc_init_complete & IWM_INIT_SW_ABORT);
+        if ((error == ETIMEDOUT || error == EWOULDBLOCK || initFault) &&
+            (!macSwitch || ownFailure) && (ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP &&
             !(sc->sc_flags & (IWM_FLAG_SHUTDOWN | IWM_FLAG_RFKILL | IWM_FLAG_HW_ERR))) {
-            XYLog("WCL: retrying firmware initialization after timeout\n");
+            // A firmware fault during MAC application can enqueue this same task
+            // while init_hw sleeps. The inline retry already replaces that attempt.
+            // Consume only pending work BEFORE retry, never a fault from the retry.
+            if (sc->sc_ic.ic_wcl_mac_reconfig &&
+                uint32_t(sc->sc_generation) == firstAttempt &&
+                !(ifp->if_flags & IFF_RUNNING) && task_del(systq, &sc->init_task))
+                that->awdlIbssLifecycleSource(ItlIbss::LifeCode::MacRetryCoalesced, firstAttempt);
+            XYLog("WCL: retrying firmware initialization after timeout or INIT fault\n");
             error = that->iwm_init(ifp);
         }
         that->awdlIbssLifecycleSource(ItlIbss::LifeCode::InitTaskResult,uint32_t(error));

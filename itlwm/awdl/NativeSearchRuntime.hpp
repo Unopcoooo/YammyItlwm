@@ -2,6 +2,9 @@
 #pragma once
 // Bounded receive-residency proof. No peer address, BSD queues or data-ready claim.
 bool ItlIwm::awdlNativeSearchReserved(){
+#ifdef AIRPORT_VTD
+ if(getMainWorkLoop()&&getMainWorkLoop()->inGate()&&awdlSharedNative.retired&&awdlNativeSearch.matches(awdlSharedNative.epoch))return false;
+#endif
  return getMainWorkLoop()&&getMainWorkLoop()->inGate()&&awdlNativeSearch.epoch!=0;
 }
 bool ItlIwm::awdlNativeSearchMayConfigure(){
@@ -20,13 +23,20 @@ bool ItlIwm::awdlNativeSearchConsumeRx(){
   uint32_t(com.sc_generation)==o.generation;
 }
 bool ItlIwm::awdlNativeSearchAddress(uint8_t out[6]){
- if(!out||!getMainWorkLoop()||!getMainWorkLoop()->inGate()||!awdlNativeSearch.active()||
+ if(!out||!getMainWorkLoop()||!getMainWorkLoop()->inGate())return false;
+#ifdef AIRPORT_VTD
+ if(awdlSharedNative.active){if(!awdlSharedNativeCurrent())return false;memcpy(out,awdlSharedNative.local,6);return true;}
+#endif
+ if(!awdlNativeSearch.active()||
     !awdlIbssWorkPending||!awdlNativeSearch.matches(awdlIbssWorkerEpoch))return false;
  memcpy(out,awdlNativeSearch.local,6);return true;
 }
 // An enabled receive backend is distinct from a synchronised peer or BSD data readiness.
 bool ItlIwm::awdlNativeSearchEnabled(){
  if(!getMainWorkLoop()||!getMainWorkLoop()->inGate()||dmaDetaching||!awdlProbeCounters)return false;
+#ifdef AIRPORT_VTD
+ if(awdlSharedNative.active)return awdlSharedNativeCurrent();
+#endif
  const auto &o=awdlNativeSearch;const auto &s=awdlIbssExclusive;
  return !(com.sc_flags&(IWM_FLAG_HW_ERR|IWM_FLAG_RFKILL|IWM_FLAG_SHUTDOWN))&&
   !s.primaryError&&!s.recoveryError&&s.generation==o.generation&&
@@ -39,6 +49,16 @@ bool ItlIwm::awdlNativeSearchEnabled(){
 }
 // Same-channel confirmation only; no retune, deadline renewal or shared AUX policy.
 bool ItlIwm::awdlNativeSearchMasterChannel(uint32_t &channel){
+#ifdef AIRPORT_VTD
+ if(awdlSharedNative.active){
+  // Configuration reads the retained lease even while a scan suspends RF.
+  if(!awdlSharedNativeCurrent(true))return false;
+  ItlAwdl::SharedFollowerWindow root;
+  channel=awdlSharedNative.currentFollower(itlAwdlRocNowNs(),root)?root.masterChannel:
+      (awdlSharedNative.configuredMaster?awdlSharedNative.configuredMaster:awdlSharedNative.radioChannel);
+  return true;
+ }
+#endif
  if(!awdlNativeSearchEnabled())return false;
  using D=ItlIbss::ExperimentObservation;const auto &d=awdlProbeCounters->ibss;
  const auto generation=awdlNativeSearch.generation;
@@ -68,6 +88,10 @@ IOReturn ItlIwm::awdlNativeSearchEnable(){
  if(!getMainWorkLoop()||!getMainWorkLoop()->inGate()||dmaDetaching||
     (com.sc_flags&(IWM_FLAG_HW_ERR|IWM_FLAG_RFKILL|IWM_FLAG_SHUTDOWN)))return kIOReturnNotReady;
  auto &o=awdlNativeSearch;
+#ifdef AIRPORT_VTD
+ if(awdlSharedNative.epoch&&awdlNativeSearch.matches(awdlSharedNative.epoch))
+  return awdlSharedNativeCurrent()?kIOReturnSuccess:kIOReturnNotReady;
+#endif
  if(awdlNativeControlTx.nativeRoleAccepted&&!awdlNativeSyncRoleReady()){
   // A retired role describes the previous epoch. The request below still checks
   // radio recovery, controller retirement and both DMA owners before reuse.
@@ -222,6 +246,9 @@ IOReturn ItlIwm::awdlNativeSearchRequest(bool stop,uint64_t expectedEpoch,bool r
 void ItlIwm::awdlNativeSearchTick(uint64_t epoch){
  if(!getMainWorkLoop()||!getMainWorkLoop()->inGate()||getMainWorkLoop()->onThread()||dmaDetaching||!awdlProbeCounters||
     epoch!=awdlIbssWorkerEpoch||!awdlNativeSearch.matches(epoch)||!awdlNativeSearch.active())return;
+#ifdef AIRPORT_VTD
+ if(awdlSharedNative.active)return;
+#endif
  using P=ItlAwdl::NativeSearchOwner::Phase;using E=ItlIbss::ExclusivePhase;using D=ItlIbss::ExperimentObservation;
  auto &o=awdlNativeSearch;auto &s=awdlIbssExclusive;auto &d=awdlProbeCounters->ibss;
  if(__atomic_exchange_n(&awdlHostSearchStopPending,0,__ATOMIC_SEQ_CST)) {

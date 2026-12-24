@@ -2,6 +2,7 @@
 #pragma once
 #include "ChannelSchedule.hpp"
 namespace ItlAwdl {
+constexpr uint32_t kPeerTimeoutUs = 2000000;  // AWDL peer lifetime, also used by PeerTable.
 // Consecutive advertisements from ONE peer must predict compatible phase and
 // AW counters. This tests internal consistency, not RF accuracy or peer trust.
 inline int64_t signedGp2Delta(uint32_t a, uint32_t b) {
@@ -18,12 +19,18 @@ struct TimingAudit {
     uint32_t receivedGp2 = 0, streak = 0, txDelayUs=0;
     int32_t residualUs = 0;
     bool compared = false, consistent = false;
+    uint16_t stableSlots = 0; // Same channel and class in two phase-aligned shared advertisements.
     TimingReason reason=TimingReason::FirstObservation;
     uint32_t gapUs=0, priorRxGp2=0, priorAwSequence=0, priorDownCounter=0,
         priorAwPeriod=0, priorPresenceMode=0, oldBoundaryGp2=0, newBoundaryGp2=0,
         sequenceDeltaRaw=0, changedSlot=UINT32_MAX;
-    void observe(const SyncParameters &s, const ChannelSequence &c, uint32_t rx,uint32_t delay=0) {
-        compared = consistent = false; residualUs = 0;
+    void observe(const SyncParameters &s, const ChannelSequence &c, uint32_t rx,uint32_t delay=0, bool sharedReacquisition=false) {
+        // A newly received advertisement can corroborate the preceding one for the
+        // lifetime of this shared peer. Predictions for transmission still age from RX.
+        const bool nativeShared=sharedReacquisition && s.awPeriod==16 && s.presenceMode==4 &&
+            scheduleConsistentWithSync(s,c);
+        const uint32_t compareAgeUs=nativeShared?kPeerTimeoutUs:500000;
+        compared = consistent = false; stableSlots = 0; residualUs = 0;
         reason=TimingReason::FirstObservation;gapUs=streak ? rx-receivedGp2 : 0;
         priorRxGp2=receivedGp2;priorAwSequence=previous.nextAwSequence;priorDownCounter=previous.txDownCounter;
         priorAwPeriod=previous.awPeriod;priorPresenceMode=previous.presenceMode;
@@ -32,19 +39,21 @@ struct TimingAudit {
         bool same = streak && c.count <= kChannelSequenceSlots && c.fill == channels.fill &&
             c.duplicates == channels.duplicates && s.awPeriod == previous.awPeriod && s.presenceMode == previous.presenceMode &&
             c.count == channels.count && c.steps == channels.steps && c.encoding == channels.encoding;
-        for (unsigned i=0; same && i<c.count; ++i)
-            same = c.entries[i].channel == channels.entries[i].channel &&
-                   c.entries[i].auxiliary == channels.entries[i].auxiliary;
+        const bool comparable = same && nativeShared && c.encoding==3;
+        uint16_t unchanged=0;
+        for (unsigned i=0; i<c.count && i<kChannelSequenceSlots && i<channels.count; ++i) {
+            if (c.entries[i].channel==channels.entries[i].channel && c.entries[i].auxiliary==channels.entries[i].auxiliary)
+                unchanged |= uint16_t(1u<<i);
+            else {same=false;if (changedSlot==UINT32_MAX)changedSlot=i;}
+        }
         if (streak) {
             if (s.awPeriod != previous.awPeriod || s.presenceMode != previous.presenceMode) reason=TimingReason::PeriodChanged;
             else if (!same) reason=TimingReason::ScheduleChanged;
-            else if (gapUs>500000) reason=TimingReason::ObservationStale;
+            else if (gapUs>compareAgeUs) reason=TimingReason::ObservationStale;
             else reason=TimingReason::PredictionInvalid;
         }
-        for (unsigned i=0; i<c.count && i<kChannelSequenceSlots && i<channels.count; ++i)
-            if (c.entries[i].channel!=channels.entries[i].channel || c.entries[i].auxiliary!=channels.entries[i].auxiliary) {changedSlot=i;break;}
         WindowPrediction oldWindow = {}, newWindow = {};
-        if (same && predictWindowWithTxDelay(previous, receivedGp2, rx, 500000,txDelayUs,oldWindow) &&
+        if ((same || comparable) && predictWindowWithTxDelay(previous, receivedGp2, rx, compareAgeUs,txDelayUs,oldWindow) &&
             predictWindowWithTxDelay(s,rx,rx,500000,delay,newWindow)) {
             compared = true;
             oldBoundaryGp2=oldWindow.nextBoundaryGp2;newBoundaryGp2=newWindow.nextBoundaryGp2;
@@ -62,6 +71,11 @@ struct TimingAudit {
                 consistent = error >= -2048 && error <= 2048;
                 reason=consistent ? TimingReason::Consistent : TimingReason::ResidualTooLarge;
             } else residualUs = 0x7fffffff;
+        }
+        // Keep full-table consumers on reacquisition. Only unchanged slots have two observations.
+        if (comparable && !same) {
+            if (consistent) stableSlots=unchanged;
+            consistent=false;reason=TimingReason::ScheduleChanged;
         }
         streak = consistent ? (streak < 1000000 ? streak+1 : streak) : 1;
         previous=s; channels=c; receivedGp2=rx;txDelayUs=delay;

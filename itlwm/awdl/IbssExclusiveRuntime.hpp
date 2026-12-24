@@ -11,6 +11,13 @@ struct ItlIbssExclusiveTransport {
         return !hal->dmaDetaching && (hal->com.sc_ic.ic_if.if_flags & IFF_UP) &&
             !(hal->com.sc_flags & (IWM_FLAG_RFKILL | IWM_FLAG_SHUTDOWN));
     }
+    bool unassociatedStation() const {
+        const auto &sc=hal->com;
+        return administrativelyUp() && sc.sc_ic.ic_opmode==IEEE80211_M_STA &&
+            (sc.sc_ic.ic_if.if_flags & IFF_RUNNING) &&
+            (sc.sc_ic.ic_state==IEEE80211_S_INIT || sc.sc_ic.ic_state==IEEE80211_S_SCAN) &&
+            (sc.ns_nstate==IEEE80211_S_INIT || sc.ns_nstate==IEEE80211_S_SCAN);
+    }
     bool canBegin() const {
         auto sc = &hal->com;
         const auto channel=&sc->sc_ic.ic_channels[6];
@@ -22,7 +29,8 @@ struct ItlIbssExclusiveTransport {
             isset(sc->sc_ucode_api,IWM_UCODE_TLV_API_STA_TYPE) &&
             isset(sc->sc_ucode_api,34) && isset(sc->sc_ucode_api,46) &&
             isset(sc->sc_enabled_capa,70) && isset(sc->sc_enabled_capa,71);
-        return profile && hal->getMainWorkLoop()->inGate() && !hal->dmaDetaching &&
+        return profile && hal->getMainWorkLoop()->inGate() &&
+            !hal->awdlSharedResourcesProtected() && !hal->dmaDetaching &&
             sc->sc_pcitag && sc->sc_ic.ic_opmode == IEEE80211_M_STA &&
             sc->sc_ic.ic_state == IEEE80211_S_RUN && sc->ns_nstate == IEEE80211_S_RUN &&
             (sc->sc_ic.ic_if.if_flags & IFF_RUNNING) && !hal->awdlScanSubmitting &&

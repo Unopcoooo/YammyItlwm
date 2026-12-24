@@ -195,7 +195,7 @@ struct ItlIbssPeerPort {
 };
 // Global port avoids changing ItlIwm's ABI layout. All access is on its main gate.
 static ItlIbssPeerPort *itlIbssPeerPort=nullptr;
-static ItlIbssPeerPort *itlDiscoveryPeerPorts[ItlAwdl::NativeDiscoverySession::PeerCapacity]={};
+static ItlIbssPeerPort *itlDiscoveryPeerPorts[ItlAwdl::NativePeerInventory::Capacity]={};
 static ItlIbssPeerPort *itlDiscoveryPeerPort(ItlIwm *h,const uint8_t *mac){
  for(auto p:itlDiscoveryPeerPorts)if(p&&p->hal==h&&!memcmp(p->reserved.peer,mac,6))return p;return nullptr;
 }
@@ -231,7 +231,7 @@ bool ItlIwm::awdlIbssPeerPrepare(const uint8_t *frame,size_t length){
  auto &s=awdlNativeDiscovery;const int slot=s.open&&!s.closed?s.peerIndex(frame+4):-1;
  const bool multi=slot>=0&&s.peers[slot].preparing;
  if(!multi&&awdlIbssPeerActive())return false;
- if(multi&&itlDiscoveryPeerPorts[slot])return false;
+ if(multi&&(unsigned(slot)>=ItlAwdl::NativePeerInventory::Capacity||itlDiscoveryPeerPorts[slot]))return false;
  uint32_t owned=0;
  for(auto p:itlDiscoveryPeerPorts)if(p){
   if(!multi||p->hal!=this||p->reserved.generation!=uint32_t(com.sc_generation))return false;

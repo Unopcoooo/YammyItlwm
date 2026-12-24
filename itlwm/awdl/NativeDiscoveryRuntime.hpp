@@ -3,7 +3,30 @@
 #include "LengthRejectDiagnostic.hpp"
 #include "PeerMulticastWindow.hpp"
 #include "NativeTxTerminal.hpp"
-bool ItlIwm::awdlNativeDiscoveryReady(){
+void ItlIwm::awdlNativeDiscoveryModel(ItlAwdl::DataContext &out){
+ out={};
+ if(!getMainWorkLoop()||!getMainWorkLoop()->inGate())return;
+#ifdef AIRPORT_VTD
+ if(awdlSharedNative.active){const auto &n=awdlSharedNative;
+  out.peers=&n.peers;out.modelGeneration=n.ticket.generation;out.modelEpoch=n.modelEpoch;out.modelHostNs=n.modelHostNs;return;}
+#endif
+ if(awdlProbeCounters)awdlProbeCounters->dataModelView(out);
+}
+bool ItlIwm::awdlNativeDiscoveryReady(bool queueDuringScan){
+ if(!getMainWorkLoop()||!getMainWorkLoop()->inGate())return false;
+#ifdef AIRPORT_VTD
+ if(awdlSharedNative.active){
+  const auto &n=awdlSharedNative;const auto &p=ItlAwdl::gDataPort;const auto &s=awdlNativeDiscovery;
+  if(n.retuning)
+   return queueDuringScan && s.open && s.sharedBsd && p.owner && !p.releasePending && p.bsdInputAction &&
+    !dmaDetaching && !(com.sc_flags&(IWM_FLAG_HW_ERR|IWM_FLAG_RFKILL|IWM_FLAG_SHUTDOWN)) &&
+    awdlNativeSearch.matches(n.epoch) && !awdlNativeSearch.stopRequested &&
+    n.matches(reinterpret_cast<uintptr_t>(p.owner),p.registeredLocal,uint32_t(com.sc_generation),dmaEpoch,itlAwdlRocNowNs()) &&
+    s.matches(n.owner,n.epoch,n.ticket.generation,itlAwdlRocNowNs());
+  return awdlSharedNativeRoleReady(true,queueDuringScan && s.open && s.sharedBsd)&&p.bsdInputAction&&
+   (!s.used||s.matches(n.owner,n.epoch,n.ticket.generation,itlAwdlRocNowNs()));
+ }
+#endif
  if(!getMainWorkLoop()||!getMainWorkLoop()->inGate()||!awdlNativeSyncRoleConfirmed()||
     ItlIbssTxPort::radioRejection(this,true)||awdlIbssDataActive()||(awdlIbssPeerActive()&&!itlNativeSearchPeerOwned(this)))return false;
  const auto &p=ItlAwdl::gDataPort;const auto &s=awdlNativeDiscovery;
@@ -15,19 +38,132 @@ bool ItlIwm::awdlNativeDiscoveryOpen(OSObject *owner,uint64_t epoch){
  if(!awdlNativeDiscoveryReady()||owner!=ItlAwdl::gDataPort.owner||epoch!=awdlNativeSearch.epoch)return false;
  auto &s=awdlNativeDiscovery;const auto now=itlAwdlRocNowNs();
  if(!s.matches(reinterpret_cast<uintptr_t>(owner),epoch,uint32_t(com.sc_generation),now)||s.open)return false;
- s.open=true;awdlNativeDiscoveryPublish();return true;
+ s.open=true;
+#ifdef AIRPORT_VTD
+ if(awdlSharedNative.active){
+  // Carry the actual early OS request and its original expiry across BSD begin.
+  // begin resets the live discovery object; it must not erase that snapshot.
+  s.mifService=awdlSharedNative.pendingService;
+  s.sharedBsd=true;awdlSharedNative.bsdOpened=true;awdlSharedNativeLearnPeers();
+ }
+#endif
+ awdlNativeDiscoveryPublish();return true;
 }
-int ItlIwm::awdlNativeDiscoveryOffer(OSObject *owner,const uint8_t *eth,size_t n){
- if(!awdlNativeDiscoveryReady()||owner!=ItlAwdl::gDataPort.owner||!awdlNativeDiscovery.open)return ENETDOWN;
+int ItlIwm::awdlNativeDiscoveryOffer(OSObject *owner,const uint8_t *eth,size_t n,bool mayWait){
+ // Copy to the bound BSD queue during a station scan. Radio submission rechecks the live visit.
+ if(!awdlNativeDiscoveryReady(true)||owner!=ItlAwdl::gDataPort.owner||!awdlNativeDiscovery.open)return ENETDOWN;
  if(!awdlNativeDiscovery.acceptsTx(eth,n)){if(eth && n>=74 && ItlAwdl::nativeMdnsGroup(eth,eth+14) && ItlAwdl::mdnsMulticastPayload(eth,eth+14,n-14,true))++awdlNativeDiscovery.aliasRejected;
   ++awdlNativeDiscovery.rejected;return EOPNOTSUPP;}
- if(!awdlNativeDiscovery.offer(eth,n,itlAwdlRocNowNs()))return ENOBUFS;
+ auto now=itlAwdlRocNowNs();
+ bool waited=false,tcpTimeout=false;
+ bool sparseQuic=false;
+ uint32_t uploadModel=0;
+#ifdef AIRPORT_VTD
+ auto &d=awdlNativeDiscovery;
+ auto &radio=awdlSharedNative;
+ bool earlyQuicCredit=false;
+ constexpr size_t fullQuicFrameMin=62+1024;
+ if(mayWait && d.sharedBsd && radio.systemManaged && radio.active &&
+    (eth[20]==17 || eth[20]==6) && !(eth[0]&1) && d.txCount>=d.admissionLimit(eth,n)){
+  d.discardExpiredTx(now,true);
+  const bool confirmedQuic=radio.confirmedUpload(eth,n,now,1);
+  const bool tcp=radio.confirmedTcpUpload(eth,n,now);
+  if(d.txCount>=d.admissionLimit(eth,n) && (tcp || confirmedQuic || d.hasQueuedUdpFlow(eth,n,now))){
+   // A new QUIC tuple can fill the FIFO before ownership moves from the previous peer.
+   earlyQuicCredit=!confirmedQuic && radio.quicPayload(eth,n) && !(eth[62]&0x80) &&
+       radio.knownQuicFlow(eth,now,true) && d.hasQueuedUdpFlow(eth,n,now,fullQuicFrameMin);
+   const auto epoch=d.epoch;const auto generation=d.generation;
+   ++d.creditWaits;
+   if(earlyQuicCredit)++d.earlyQuicCreditWaits;
+   if(eth[20]==17 && radio.quicPayload(eth,n)<1024)++d.shortCreditWaits;
+   if(d.waitingPorts)++d.contendedCreditWaits;
+   bool reserved=false;
+   uint64_t deadline;
+   auto &flow=radio.transferFlows[radio.transferFlowIndex];
+   if(tcp)++radio.tcpCreditWaits;
+   if((tcp || confirmedQuic) && flow.wideRxBytes<radio.BulkTransferBytes)flow.comparison.backlogged(radio.radioChannel,now);
+   // A TCP output callback may hold socket resources needed for returning ACKs.
+   // Only the sole writer, after exhausting the spill reserve, may wait
+   // for one nearby opening. Do not inherit the full QUIC wait budget.
+   constexpr unsigned shortUs=ItlP2p::ListenerTimeEvent::DurationTu*1024;
+   unsigned waitUs=(confirmedQuic || earlyQuicCredit)?radio.uploadCreditWaitUs(eth,now):shortUs;
+   if(tcp && !d.waitingPorts && d.txCount>=d.ordinaryLimit()+d.TcpSpill){
+    waitUs=radio.tcpCreditWaitUs(eth,now);
+    if(waitUs>shortUs)++d.extendedTcpWaits;
+   }
+   const auto leaseUs=now<d.endNs?(d.endNs-now)/1000:0;
+   clock_interval_to_deadline(leaseUs<waitUs?unsigned(leaseUs):waitUs,kMicrosecondScale,&deadline);
+   auto gate=getMainCommandGate();
+   // One writer owns the next slot. Contenders share the same bounded wait
+   // and must recheck the owner's reservation after every wake.
+   while(d.open && d.txCount>=(reserved?d.peerLimit(eth):d.admissionLimit(eth,n))){
+    if(!d.waitingPorts){
+     d.waitingTcp=tcp;d.waitingPorts=radio.quicPorts(eth,false);memcpy(d.waitingPeer,eth,6);reserved=true;
+    }
+    const auto wake=gate->commandSleep(&d.waitingPorts,deadline,THREAD_UNINT);
+    if(d.epoch!=epoch || d.generation!=generation)return ENETDOWN;
+    if(wake!=THREAD_AWAKENED){
+     tcpTimeout=tcp && reserved && wake==THREAD_TIMED_OUT;
+     break;
+    }
+   }
+   if(reserved){
+    d.waitingPorts=0;d.waitingTcp=false;
+    gate->commandWakeup(&d.waitingPorts,false);
+   }
+   now=itlAwdlRocNowNs();waited=true;
+   if(!d.open || !awdlNativeDiscoveryReady(true) || owner!=ItlAwdl::gDataPort.owner)return ENETDOWN;
+   if(!d.acceptsTx(eth,n)){++d.rejected;return EOPNOTSUPP;}
+  }
+ }
+ if(d.sharedBsd && radio.systemManaged && radio.active && (radio.confirmedTcpUpload(eth,n,now) || radio.confirmedUpload(eth,n,now,1)))
+  uploadModel=radio.modelEpoch;
+ if(tcpTimeout && !radio.confirmedTcpUpload(eth,n,now))tcpTimeout=false;
+ sparseQuic=awdlNativeDiscovery.sharedBsd && awdlSharedNative.sparseQuicOffer(eth,n,now);
+#endif
+ const auto fullBefore=awdlNativeDiscovery.fullOffers;
+ if(!awdlNativeDiscovery.offer(eth,n,now,sparseQuic,uploadModel,tcpTimeout)){
+  if(!mayWait && awdlNativeDiscovery.fullOffers!=fullBefore)++awdlNativeDiscovery.nonWaitableFullOffers;
+  if(waited){
+   ++awdlNativeDiscovery.creditWaitRejects;
+#ifdef AIRPORT_VTD
+   if(awdlNativeDiscovery.fullOffers!=fullBefore){
+    // A live QUIC connection recovers datagram loss without treating the private FIFO as link pressure.
+    if(radio.confirmedUpload(eth,n,now,1))return EJUSTRETURN;
+    if(earlyQuicCredit && radio.knownQuicFlow(eth,now,true) && d.hasQueuedUdpFlow(eth,n,now,fullQuicFrameMin)){
+     ++d.earlyQuicCreditDrops;return EJUSTRETURN;
+    }
+   }
+#endif
+  }
+  return ENOBUFS;
+ }
+ if(waited)++awdlNativeDiscovery.creditAdmissions;
+#ifdef AIRPORT_VTD
+ if(waited && eth[20]==6)++radio.tcpCreditAdmissions;
+#endif
+#ifdef AIRPORT_VTD
+ if(awdlSharedNative.active){
+  awdlNativeDiscovery.notePeerHandshake(eth,n,false,now);
+  awdlSharedNative.noteTransferPacket(eth,n,false,now,nullptr,awdlNativeDiscovery.mifService.currentCompanionPort());
+  getMainCommandGate()->commandWakeup(&awdlListenerContextTrace.control,false);
+ }
+ else
+#endif
  getMainCommandGate()->commandWakeup(&awdlIbssWorkPending,false);return 0;
 }
 void ItlIwm::awdlNativeDiscoveryStop(){
  if(!getMainWorkLoop()||!getMainWorkLoop()->inGate())return;
  auto &s=awdlNativeDiscovery;if(!s.used||s.closed)return;s.close();
+ if(s.waitingPorts)getMainCommandGate()->commandWakeup(&s.waitingPorts,false);
+#ifdef AIRPORT_VTD
+ if(awdlSharedNative.active)awdlSharedNative.stopping=true;
+#endif
  if(s.port&&s.port==awdlIbssTxPort)awdlIbssTxCancel();
+#ifdef AIRPORT_VTD
+ if(awdlSharedNative.active)getMainCommandGate()->commandWakeup(&awdlListenerContextTrace.control,false);
+ else
+#endif
  getMainCommandGate()->commandWakeup(&awdlIbssWorkPending,false);awdlNativeDiscoveryPublish();
 }
 void ItlIwm::awdlNativeDiscoveryReceive(const uint8_t *frame,size_t n,unsigned channel,uint32_t gp2){
@@ -52,6 +188,9 @@ void ItlIwm::awdlNativeDiscoveryReceive(const uint8_t *frame,size_t n,unsigned c
 void ItlIwm::awdlNativeDiscoveryTick(){
  if(!getMainWorkLoop()->inGate()||getMainWorkLoop()->onThread())return;
  auto &s=awdlNativeDiscovery;
+#ifdef AIRPORT_VTD
+ if(awdlSharedNative.active)return;
+#endif
  if(!s.used)return;
  if(!awdlNativeDiscoveryReady())awdlNativeDiscoveryStop();
  if(s.port){
@@ -153,22 +292,33 @@ void ItlIwm::awdlNativeDiscoveryTick(){
 void ItlIwm::awdlNativeDiscoveryPublish(){
  if(!getMainWorkLoop()||!getMainWorkLoop()->inGate()||!getController())return;
  const auto &s=awdlNativeDiscovery;auto d=OSDictionary::withCapacity(18);if(!d)return;
- const char *keys[]={"Version","Epoch","Generation","Open","Closed","DeadlineNs","TxQueued","RxQueued","Offered","Rejected","Submitted","Completed","Failed","Received","Delivered","InputErrors","Outstanding","CABBudgetUsed","PeerWindowTx","ServiceUpdates","ServiceMifTx","RepliesSubmitted","TxTraceOverflow","AliasRejected","RxLocalSyn8770","RxLocalNd","ExpiredTx"};
- const uint64_t values[]={1,s.epoch,s.generation,s.open,s.closed,s.endNs,s.txCount,s.rxCount,s.offered,s.rejected,s.submitted,s.completed,s.failed,s.received,s.delivered,s.inputErrors,s.port&&s.port==awdlIbssTxPort&&s.port->adapter.pending(),awdlNativeControlTx.submitted+s.submitted,s.peerWindowTx,s.mifService.accepted,s.mifService.sent,s.repliesSubmitted,s.traceOverflow,s.aliasRejected,s.rxLocalSyn,s.rxLocalNd,s.expiredTx};
+ const char *keys[]={"Version","Epoch","Generation","Open","Closed","DeadlineNs","TxQueued","RxQueued","Offered","Rejected","Submitted","Completed","Failed","Received","Delivered","InputErrors","Outstanding","CABBudgetUsed","PeerWindowTx","ServiceUpdates","ServiceMifTx","RepliesSubmitted","TxTraceOverflow","AliasRejected","RxLocalSyn8770","RxLocalNd","ExpiredTx","QueueFullOffers","FullQueueScans","FullQueueScanSkips","TxCreditWaits","TxCreditAdmissions","TxCreditWaitRejects","TxShortCreditWaits","TxContendedCreditWaits","TxNonWaitableFullOffers","RxQueuePeak","TxEarlyQuicCreditWaits","TxEarlyQuicCreditDrops","FoldedFeedback","FullFeedback","ExtendedTcpWaits"};
+ const uint64_t values[]={1,s.epoch,s.generation,s.open,s.closed,s.endNs,s.txCount,s.rxCount,s.offered,s.rejected,s.submitted,s.completed,s.failed,s.received,s.delivered,s.inputErrors,s.port&&s.port==awdlIbssTxPort&&s.port->adapter.pending(),awdlNativeControlTx.submitted+s.submitted,s.peerWindowTx,s.mifService.accepted,s.mifService.sent,s.repliesSubmitted,s.traceOverflow,s.aliasRejected,s.rxLocalSyn,s.rxLocalNd,s.expiredTx,s.fullOffers,s.fullScans,s.fullScanSkips,s.creditWaits,s.creditAdmissions,s.creditWaitRejects,s.shortCreditWaits,s.contendedCreditWaits,s.nonWaitableFullOffers,s.rxHighWater,s.earlyQuicCreditWaits,s.earlyQuicCreditDrops,s.foldedFeedback,s.fullFeedback,s.extendedTcpWaits};
+ static_assert(sizeof(keys)/sizeof(keys[0])==sizeof(values)/sizeof(values[0]),"BSD discovery counters");
  bool ok=true;for(unsigned i=0;i<sizeof(values)/sizeof(values[0])&&ok;++i){auto n=OSNumber::withNumber(values[i],64);if(!n){ok=false;break;}ok=d->setObject(keys[i],n);n->release();}
+ if(s.tcpOfferTotal){
+  const unsigned count=s.tcpOfferTotal<s.TcpOfferCapacity?s.tcpOfferTotal:s.TcpOfferCapacity;
+  auto raw=OSData::withBytes(s.tcpOffers,unsigned(count*sizeof(s.tcpOffers[0])));
+  if(raw){d->setObject("TcpUploadOffers",raw);raw->release();}
+ }
+ if(s.sharedBsd && s.expiredTx){
+  const auto count=s.expiredTx<s.ExpiryCapacity?s.expiredTx:s.ExpiryCapacity;
+  auto raw=OSData::withBytes(s.expiryRecords,unsigned(count*sizeof(s.expiryRecords[0])));
+  if(raw){d->setObject("ExpiredTxRecords",raw);raw->release();}
+ }
  const char *peerResultKeys[]={"PeerTxResult0","PeerTxResult1","PeerTxResult2","PeerTxResult3","PeerTxResult4","PeerTxResult5","PeerTxResult6","PeerTxResult7","PeerTxResult8","PeerTxResult9","PeerTxResult10","PeerTxResult11","PeerTxResult12","PeerTxResult13","PeerTxResult14","PeerTxResult15"};
  for(unsigned i=0;i<s.peerSubmitted&&i<16&&ok;++i){
   auto v=OSNumber::withNumber(s.peerTxResults[i],64);if(!v){ok=false;break;}
   ok=d->setObject(peerResultKeys[i],v);v->release();
  }
- const char *peerKeysStatus[]={"PeerPreparing","PeerPrepared","PeerPublished","PeerOutstanding","UnicastSubmitted","UnicastCompleted","UnicastFailed","UnicastDelivered","UnicastRetryExhausted","UnicastSoftwareRetries"};
- const uint64_t peerValues[]={s.peerPreparing,s.peerPrepared,s.peerPublished,s.peerFlight,s.peerSubmitted,s.peerCompleted,s.peerFailures,s.peerDelivered,s.peerRetryExhausted,s.peerSoftwareRetries};
+ const char *peerKeysStatus[]={"PeerPreparing","PeerPrepared","PeerPublished","PeerOutstanding","UnicastSubmitted","UnicastCompleted","UnicastFailed","UnicastDelivered","UnicastRetryExhausted","UnicastSoftwareRetries","MaxPeerTxQueueNs","MaxPeerRxQueueNs"};
+ const uint64_t peerValues[]={s.peerPreparing,s.peerPrepared,s.peerPublished,s.peerFlight,s.peerSubmitted,s.peerCompleted,s.peerFailures,s.peerDelivered,s.peerRetryExhausted,s.peerSoftwareRetries,s.maxPeerTxQueueNs,s.maxPeerRxQueueNs};
  for(unsigned i=0;i<sizeof(peerValues)/sizeof(peerValues[0])&&ok;++i){auto v=OSNumber::withNumber(peerValues[i],64);if(!v){ok=false;break;}ok=d->setObject(peerKeysStatus[i],v);v->release();}
  unsigned peerCount=0,preparedCount=0,publishedCount=0;
  for(const auto &peer:s.peers){peerCount+=peer.key.valid();preparedCount+=peer.prepared;publishedCount+=peer.published;}
- const char *multiKeys[]={"PeerCount","PeerPreparedCount","PeerPublishedCount","PeerCapacity","PeerFlightIndex"};
- const uint64_t multiValues[]={peerCount,preparedCount,publishedCount,s.PeerCapacity,s.peerFlight?s.flightPeer:s.PeerCapacity};
- for(unsigned i=0;i<5&&ok;++i){auto v=OSNumber::withNumber(multiValues[i],64);if(!v){ok=false;break;}ok=d->setObject(multiKeys[i],v);v->release();}
+ const char *multiKeys[]={"PeerCount","PeerPreparedCount","PeerPublishedCount","PeerCapacity","PeerFlightIndex","PeerPublicationRetries","EarlyOpenHeld","EarlyOpenReleased","EarlyOpenExpired"};
+ const uint64_t multiValues[]={peerCount,preparedCount,publishedCount,s.peerCapacity(),s.peerFlight?s.flightPeer:s.peerCapacity(),s.peerPublicationRetries,s.earlyHeld,s.earlyReleased,s.earlyExpired};
+ for(unsigned i=0;i<sizeof(multiValues)/sizeof(multiValues[0])&&ok;++i){auto v=OSNumber::withNumber(multiValues[i],64);if(!v){ok=false;break;}ok=d->setObject(multiKeys[i],v);v->release();}
  const char *addressKeys[]={"RxAddressedLocal","RxAddressedGroup","RxAddressedForeign"};
  const uint32_t addressValues[]={s.rxAddressedLocal,s.rxAddressedGroup,s.rxAddressedForeign};
  for(unsigned i=0;i<3&&ok;++i){auto v=OSNumber::withNumber(addressValues[i],32);if(!v){ok=false;break;}ok=d->setObject(addressKeys[i],v);v->release();}
@@ -185,6 +335,12 @@ void ItlIwm::awdlNativeDiscoveryPublish(){
   const char *names[]={targetKeys[i],plainKeys[i],firstKeys[i],timeKeys[i]};
   const uint64_t values[]={s.rxTarget[i],s.rxTargetPlain[i],s.rxTargetFirst[i],s.rxTargetFirstUs[i]};
   for(unsigned j=0;j<4&&ok;++j){auto v=OSNumber::withNumber(values[j],64);if(!v){ok=false;break;}ok=d->setObject(names[j],v);v->release();}
+ }
+ const char *serviceKeys[]={"MixedPeerAdmissions","NonHeadRemovals","RxFollowupBatches","TcpSpillAdmissions"};
+ const uint32_t serviceValues[]={s.mixedAdmissions,s.nonHeadRemovals,s.rxFollowupBatches,s.tcpSpillAdmissions};
+ for(unsigned i=0;i<sizeof(serviceKeys)/sizeof(*serviceKeys) && ok;++i){
+  auto value=OSNumber::withNumber(serviceValues[i],32);
+  if(!value)ok=false;else {ok=d->setObject(serviceKeys[i],value);value->release();}
  }
  const char *rxKeys[]={"RxRawData","RxRawPlain","RxCommonData","RxCommonPlain","RxCommonChained","RxEntryPlain","RxShortFrame","RxNotReady","RxStalePeer","RxQueueFull","RxEnvelope","RxMdns","RxHistoryFull","RxSequence"};
  static_assert(sizeof(rxKeys)/sizeof(*rxKeys)==ItlAwdl::NativeDiscoverySession::RxStages,"RX schema");

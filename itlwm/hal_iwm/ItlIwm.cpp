@@ -99,6 +99,9 @@ detach(IOPCIDevice *device)
             timeout_del(&that->com.sc_ic.ic_bgscan_timeout);
             that->com.sc_flags |= IWM_FLAG_SHUTDOWN;
             that->com.sc_generation++;
+#ifdef AIRPORT_WCL
+            that->awdlCoexistResourceInvalidate();
+#endif
             pci->setBusMasterEnable(false);
             auto intr = that->com.ih;
             if (intr && intr->intr)
@@ -118,6 +121,9 @@ detach(IOPCIDevice *device)
                 that->iwm_reset_rx_ring(&that->com,&that->com.rxq);
                 that->awdlIbssPeerStopped();
             }
+#endif
+#ifdef AIRPORT_WCL
+            that->awdlSharedManagementStopped();
 #endif
             for (unsigned int i = 0; i < nitems(that->com.txq); i++)
                 that->iwm_reset_tx_ring(&that->com, &that->com.txq[i]);
@@ -289,6 +295,12 @@ releaseAll()
 #endif
     XYLog("%s\n", __FUNCTION__);
     pci_intr_handle *intrHandler = com.ih;
+#if defined(AIRPORT_WCL) && defined(AIRPORT_VTD)
+    if (awdlRescanTimer) {
+        timeout_del(&awdlRescanTimer);
+        timeout_free(&awdlRescanTimer);
+    }
+#endif
     if (com.sc_calib_to) {
         timeout_del(&com.sc_calib_to);
         timeout_free(&com.sc_calib_to);

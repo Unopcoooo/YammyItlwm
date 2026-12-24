@@ -65,6 +65,9 @@ int ItlIwm::awdlListenerTxComplete(unsigned queue,unsigned slot,uint32_t status)
 }
 void ItlIwm::awdlListenerTxCancel(){auto p=itlListenerTxPort;if(!p||p->hal!=this)return;++p->calls;p->adapter.cancel();--p->calls;}
 void ItlIwm::awdlListenerTxStopped(){
+#ifdef AIRPORT_VTD
+ awdlSharedManagementStopped();
+#endif
  auto p=itlListenerTxPort;if(!p||p->hal!=this)return;++p->calls;p->stopEvidence=true;p->retiring=true;
  p->adapter.hardwareStopped();--p->calls;
  if(!p->calls&&!p->held&&!p->adapter.pending()&&!p->mismatch){itlListenerTxPort=nullptr;delete p;}

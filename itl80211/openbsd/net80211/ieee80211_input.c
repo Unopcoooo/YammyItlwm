@@ -323,6 +323,21 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
         }
     } else
         hdrlen = 0;
+    /* Shared-channel reception can deliver another station's teardown frame.
+     * Validate its infrastructure addresses before touching this BSS's RX state. */
+    if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_state == IEEE80211_S_RUN &&
+        type == IEEE80211_FC0_TYPE_MGT &&
+        (subtype == IEEE80211_FC0_SUBTYPE_DEAUTH ||
+         subtype == IEEE80211_FC0_SUBTYPE_DISASSOC)) {
+        const struct ieee80211_node *bss = ic->ic_bss;
+        if (!bss || !IEEE80211_ADDR_EQ(wh->i_addr2, bss->ni_bssid) ||
+            !IEEE80211_ADDR_EQ(wh->i_addr3, bss->ni_bssid) ||
+            (!IEEE80211_IS_MULTICAST(wh->i_addr1) &&
+             !IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr))) {
+            ic->ic_stats.is_rx_wrongbss++;
+            goto out;
+        }
+    }
     if ((hasqos = ieee80211_has_qos(wh))) {
         qos = ieee80211_get_qos(wh);
         tid = qos & IEEE80211_QOS_TID;
@@ -1938,6 +1953,8 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
     } else
         is_new = 0;
     
+    const unsigned homeChannel = ic->ic_bss ?
+        ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan) : 0;
     ni->ni_chan = &ic->ic_channels[chan];
     
     if (htcaps)
@@ -2052,8 +2069,14 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
          * driver sent a probe request after a missed beacon event.
          * This probe response indicates the AP is still serving us
          * so don't allow ieee80211_watchdog() to move us into SCAN.
+         * During BGSCAN, require a frame for this station on its home channel.
          */
-        if ((ic->ic_flags & IEEE80211_F_BGSCAN) == 0)
+        if ((ic->ic_flags & IEEE80211_F_BGSCAN) == 0 ||
+            (ic->ic_mgt_timer && ic->ic_bss &&
+             rxi->rxi_chan && rxi->rxi_chan == homeChannel &&
+             IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid) &&
+             IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid) &&
+             IEEE80211_ADDR_EQ(wh->i_addr1, isprobe ? ic->ic_myaddr : etherbroadcastaddr)))
             ic->ic_mgt_timer = 0;
     }
     /*

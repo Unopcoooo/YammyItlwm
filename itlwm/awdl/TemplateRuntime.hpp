@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "NativeAbi.hpp"
 #include <stdint.h>
 #include <string.h>
 namespace ItlAwdl {
@@ -70,14 +71,15 @@ inline bool templateScheduleValid(const TemplateSyncConfig &s,uint8_t channel) {
 }
 // Sequoia native producer/consumer use records at +12, stride12 (not wire TLVs).
 inline bool decodeNativeSequence(const uint8_t *p,unsigned n,TemplateSyncConfig &out){
-    if(!p||n!=400||p[5]!=16||p[6]!=0||p[7]>3||p[8]||p[9]!=255)return false;
-    TemplateSyncConfig next=out;next.count=16;next.encoding=3;next.steps=p[7]+1;
-    for(unsigned i=0;i<16;++i){
-        const auto r=p+12+12*i;
-        uint32_t version=uint32_t(r[0])|(uint32_t(r[1])<<8)|(uint32_t(r[2])<<16)|(uint32_t(r[3])<<24);
-        uint32_t channel=uint32_t(r[4])|(uint32_t(r[5])<<8)|(uint32_t(r[6])<<16)|(uint32_t(r[7])<<24);
-        uint32_t flags=uint32_t(r[8])|(uint32_t(r[9])<<8)|(uint32_t(r[10])<<16)|(uint32_t(r[11])<<24);
-        if(version!=1||(channel!=0&&channel!=6)||(channel==6&&flags!=8)||(channel==0&&flags))return false;
+    using Seq=ItlAbi::Sequence24H32;
+    if(!p||n!=Seq::Bytes||p[Seq::Count]!=Seq::Slots||p[Seq::Encoding]!=0||
+       p[Seq::Steps]>3||p[Seq::Spare]||p[Seq::Fill]!=255)return false;
+    TemplateSyncConfig next=out;next.count=Seq::Slots;next.encoding=3;next.steps=p[Seq::Steps]+1;
+    for(unsigned i=0;i<Seq::Slots;++i){
+        const auto r=Seq::entry(p,i);
+        const auto version=Seq::word(r),channel=Seq::word(r+Seq::Channel),flags=Seq::word(r+Seq::Flags);
+        // Native may spell the same channel-six HT20 slot with explicit 20 MHz.
+        if(version!=1||(channel!=0&&channel!=6)||(channel==6&&flags!=8&&flags!=10)||(channel==0&&flags))return false;
         next.channels[i]=channel?0x5106:0;
     }
     out=next;return true;
